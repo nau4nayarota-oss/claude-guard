@@ -1,0 +1,941 @@
+"""Окно и трей Claude Guard by pxn1kx: боковое меню и страницы Главная / Статистика / Логи / Настройки."""
+import ctypes
+import html
+import json
+import logging
+import os
+import re
+import time
+
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, Signal, Slot)
+from PySide6.QtGui import QAction, QFont, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
+                               QLabel, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget,
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
+
+import guard
+import i18n
+import monster
+from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
+from i18n import tr
+from widgets import (P, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
+                     SectionLabel, Segmented, Select, SettingRow, SmallButton, StatTile, Switch, TrafficPanel,
+                     ValueLabel, bytes_text, font, rate_text)
+
+APP_TITLE = "Claude Guard by pxn1kx"
+PREFS_PATH = guard.APP_DIR / "ui.json"
+THEMES = ("black", "graphite", "light")
+
+
+def load_prefs() -> dict:
+    d = {"theme": "black", "lang": "ru", "notify": True}
+    try:
+        d.update(json.loads(PREFS_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+def save_prefs(d: dict) -> None:
+    guard.APP_DIR.mkdir(parents=True, exist_ok=True)
+    PREFS_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def stylesheet() -> str:
+    c = {k: getattr(P, k).name() for k in ("bg", "side", "panel", "panel_hi", "line", "line_hi", "text", "muted",
+                                          "dim", "accent", "ink", "red", "log_bg")}
+    return f"""
+QWidget#root {{ background: {c['bg']}; }}
+QWidget#side {{ background: {c['side']}; }}
+QLabel {{ color: {c['text']}; background: transparent; }}
+QScrollArea#page {{ background: transparent; border: none; }}
+QScrollArea#page > QWidget#qt_scrollarea_viewport {{ background: transparent; }}
+QWidget#pageInner, QStackedWidget {{ background: transparent; }}
+QPlainTextEdit {{ background: {c['log_bg']}; color: {c['muted']}; border: 1px solid {c['line']}; padding: 6px 8px;
+                 selection-background-color: {c['red']}; selection-color: #ffffff; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {c['dim']}; border-radius: 3px; min-height: 24px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+QMenu {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['line']}; padding: 4px; }}
+QMenu::item {{ padding: 7px 22px 7px 12px; }}
+QMenu::item:selected {{ background: {c['accent']}; color: {c['ink']}; }}
+QMenu::separator {{ height: 1px; background: {c['line']}; margin: 4px 6px; }}
+QToolTip {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['line_hi']}; padding: 4px; }}
+QMessageBox {{ background: {c['panel']}; }}
+QMessageBox QLabel {{ color: {c['text']}; }}
+QMessageBox QPushButton {{ background: {c['panel_hi']}; color: {c['text']}; border: 1px solid {c['line_hi']};
+                          padding: 6px 18px; min-width: 70px; }}
+QMessageBox QPushButton:hover {{ background: {c['accent']}; color: {c['ink']}; }}
+QFrame#vline {{ background: {c['line']}; }}
+"""
+
+
+# --- журнал ---
+
+_EXE_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\\n]*\\)+([^\\\n]+?\.(?:exe|dll))", re.I)
+# метка слева от строки журнала: по началу сообщения
+_TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("Адрес TUN", "TUN"),
+         ("Защита включена", "ON"), ("Защита выключена", "OFF"), ("Все фильтры", "WFP"), ("Фильтры", "WFP"),
+         ("Режим защиты", "MODE"), ("Локальная сеть", "LAN"), ("Под защитой", "EXE"), ("Новый exe", "+EXE"),
+         ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Свой путь", "CFG"), ("Обновление", "UPD"),
+         ("Автозапуск", "SYS"), ("Старт", "SYS"))
+LOG_GROUPS = (None, {"VPN", "TUN"}, {"WFP", "ON", "OFF", "MODE", "LAN"}, {"EXE", "+EXE", "-EXE", "CFG", "UPD"}, "err")
+
+
+class LogBridge(QObject, logging.Handler):
+    line = Signal(object)
+
+    def __init__(self):
+        QObject.__init__(self)
+        logging.Handler.__init__(self)
+        self.entries: list[dict] = []
+
+    def emit(self, record):  # noqa: D401 — переопределение logging.Handler.emit
+        raw = record.getMessage()
+        tag = "ERR" if record.levelno >= logging.ERROR else next((t for pre, t in _TAGS if raw.startswith(pre)), "·")
+        e = {"ts": time.strftime("%H:%M:%S", time.localtime(record.created)), "tag": tag, "level": record.levelno,
+             "msg": _EXE_PATH.sub(r"\1", raw), "raw": raw}  # в окне хватает имени exe, полный путь — в guard.log
+        self.entries = (self.entries + [e])[-1000:]
+        self.line.emit(e)
+
+
+def log_html(e: dict) -> str:
+    warn = e["level"] >= logging.WARNING
+    tcol = P.red if warn else (P.text if e["tag"] not in ("·", "SYS", "OFF", "-EXE") else P.muted)
+    mcol = P.red_soft if warn else P.muted
+    return (f'<span style="color:{P.dim.name()}">{e["ts"]}</span>&nbsp;&nbsp;'
+            f'<span style="color:{tcol.name()}">{e["tag"].ljust(4).replace(" ", "&nbsp;")}</span>&nbsp;&nbsp;'
+            f'<span style="color:{mcol.name()}">{html.escape(e["msg"])}</span>')
+
+
+def log_match(e: dict, group) -> bool:
+    if group is None:
+        return True
+    if group == "err":
+        return e["level"] >= logging.WARNING
+    return e["tag"] in group
+
+
+# --- фоновый поток ---
+
+class GuardWorker(QObject):
+    """Опрос процессов/сети и работа с WFP — в отдельном потоке, чтобы не дёргать анимации."""
+    snapshot = Signal(object)
+    toggled = Signal(object)
+
+    def __init__(self, g: guard.Guard):
+        super().__init__()
+        self.g = g
+
+    @Slot()
+    def tick(self) -> None:
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_enabled(self, on: bool) -> None:
+        self.g.set_enabled(on)
+        self.toggled.emit(self.g.tick())
+
+    @Slot(str)
+    def set_mode(self, mode: str) -> None:
+        self.g.set_mode(mode)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_lan(self, on: bool) -> None:
+        self.g.set_allow_lan(on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(str, str, bool)
+    def edit_list(self, which: str, path: str, add: bool) -> None:
+        self.g.edit_list(which, path, add)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot()
+    def drop_all(self) -> None:
+        self.g.drop_all_filters()
+        self.snapshot.emit(self.g.tick())
+
+
+# --- статистика сессии ---
+
+class SessionStats:
+    def __init__(self):
+        self.started = time.time()
+        self.vpn_since: float | None = None
+        self.drops = 0
+        self.last_drop: float | None = None
+        self.offline = 0.0
+        self.rx = self.tx = 0
+        self.rate = (0.0, 0.0)
+        self.prot_since: float | None = None
+        self.blocked = 0.0
+        self._io: tuple[int, int] | None = None
+        self._last: float | None = None
+        self._via: bool | None = None
+
+    def update(self, s: Snapshot) -> None:
+        now = time.time()
+        dt = now - self._last if self._last else 0.0
+        self._last = now
+        via = s.net.via_vpn
+        if via and not self._via:
+            self.vpn_since = now
+        if self._via and not via:
+            self.drops += 1
+            self.last_drop = now
+            self.vpn_since = None
+        if self._via is not None and not via:
+            self.offline += dt
+        self._via = via
+        if s.enabled and self.prot_since is None:
+            self.prot_since = now
+        elif not s.enabled:
+            self.prot_since = None
+        if s.state == State.BLOCKED:
+            self.blocked += dt
+        n = s.net
+        if n.tun_name and self._io and n.rx >= self._io[0] and n.tx >= self._io[1] and dt > 0.2:
+            drx, dtx = n.rx - self._io[0], n.tx - self._io[1]
+            self.rx += drx
+            self.tx += dtx
+            self.rate = (drx / dt, dtx / dt)
+        elif not n.tun_name:
+            self.rate = (0.0, 0.0)
+        self._io = (n.rx, n.tx) if n.tun_name else None
+
+
+def dur_text(sec: float) -> str:
+    d, rem = divmod(int(sec), 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    base = f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{d} {tr('d')} {base}" if d else base
+
+
+def clock_text(ts: float | None) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "—"
+
+
+def _short(path: str) -> str:
+    # .exe не пишем — в заголовке секции и так «N EXE», а плашки становятся короче
+    name, low = os.path.splitext(os.path.basename(path))[0], path.lower()
+    if "\\claude-code\\" in low:
+        return f"{name} · Code"
+    if "\\localcache\\" in low:
+        return f"{name} · {tr('copy')}"
+    return name
+
+
+def _dark_titlebar(w: QWidget) -> None:
+    try:
+        hwnd = int(w.winId())
+        dark = P.bg.lightness() < 128
+        cap = P.bg
+        colorref = cap.red() | (cap.green() << 8) | (cap.blue() << 16)
+        txt = P.text
+        tref = txt.red() | (txt.green() << 8) | (txt.blue() << 16)
+        for attr, val in ((20, int(dark)), (35, colorref), (36, tref)):
+            v = ctypes.c_int(val)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
+    except (OSError, AttributeError):
+        pass
+
+
+def _vbox(parent: QWidget | None = None, spacing: int = 10) -> QVBoxLayout:
+    lay = QVBoxLayout(parent) if parent else QVBoxLayout()
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    return lay
+
+
+def _heading(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setFont(font("display", 17, QFont.Bold, 4))
+    return lab
+
+
+# --- страницы ---
+
+class Page(QWidget):
+    """Страница со скроллом; колонка контента не шире max_w и по центру."""
+
+    def __init__(self, max_w: int = 1120, scroll: bool = True):
+        super().__init__()
+        self.max_w = max_w
+        outer = _vbox(self, 0)
+        self.inner = QWidget()
+        self.inner.setObjectName("pageInner")
+        self.v = _vbox(self.inner, 12)
+        if scroll:
+            sa = QScrollArea()
+            sa.setObjectName("page")
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sa.setWidget(self.inner)
+            outer.addWidget(sa)
+        else:
+            outer.addWidget(self.inner)
+
+    def resizeEvent(self, e):
+        side = max(0, (self.width() - self.max_w) // 2)
+        self.v.setContentsMargins(side + 22, 6, side + 22, 18)
+        super().resizeEvent(e)
+
+
+class HomePage(Page):
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.monster = monster.MonsterView()
+        self.v.addWidget(self.monster)
+        self.title = GlitchTitle()
+        self.v.addWidget(self.title)
+        self.sub = QLabel()
+        self.sub.setAlignment(Qt.AlignCenter)
+        self.sub.setWordWrap(True)
+        self.sub.setFont(font("mono", 8.6))
+        self.v.addWidget(self.sub)
+        self.btn = GlitchButton()
+        self.btn.setMaximumWidth(620)
+        self.btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn.clicked.connect(win.toggle)
+        self.v.addWidget(self.btn, 0, Qt.AlignHCenter)
+        self.v.addSpacing(4)
+        self.grid = QGridLayout()
+        self.grid.setSpacing(8)
+        self.t_vpn = StatTile(tr("t_vpn"))
+        self.t_route = StatTile(tr("t_route"))
+        self.t_mode = StatTile(tr("t_mode"))
+        self.v.addLayout(self.grid)
+        self._cols = 0
+        self.traffic = TrafficPanel(tr("traffic"), tr("peak"))
+        self.v.addWidget(self.traffic)
+        self.v.addSpacing(2)
+        self.sec = SectionLabel(tr("sec_protected"))
+        self.v.addWidget(self.sec)
+        self.chips = Chips()
+        self.v.addWidget(self.chips)
+        self.v.addStretch(1)
+        self._place_tiles(2)
+
+    def _place_tiles(self, cols: int) -> None:
+        if cols == self._cols:
+            return
+        self._cols = cols
+        for w in (self.t_vpn, self.t_route, self.t_mode):
+            self.grid.removeWidget(w)
+        self.grid.addWidget(self.t_vpn, 0, 0)
+        self.grid.addWidget(self.t_route, 0, 1)
+        if cols == 3:
+            self.grid.addWidget(self.t_mode, 0, 2)
+        else:
+            self.grid.addWidget(self.t_mode, 1, 0, 1, 2)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # монстр — баннер сверху, основное место отдаём статистике
+        self.monster.setFixedHeight(max(170, min(300, int(self.height() * 0.30))))
+        col = min(self.width(), self.max_w)
+        self._place_tiles(3 if col >= 640 else 2)
+        self.title.set_pt(26 if self.width() >= 900 else 20)
+
+    def render(self, s: Snapshot, st: SessionStats, win: "MainWindow") -> None:
+        sysm = s.system_active
+        title = tr({State.ONLINE: "st_online", State.BLOCKED: "st_blocked", State.OFF: "st_off",
+                    State.LEAK: "st_leak"}[s.state])
+        sub_key = {State.ONLINE: "sub_online_sys" if sysm else "sub_online",
+                   State.BLOCKED: "sub_blocked_sys" if sysm else "sub_blocked",
+                   State.OFF: "sub_off", State.LEAK: "sub_leak"}[s.state]
+        self.monster.set_state(s.state)
+        self.title.set_text(title, P.muted if s.state == State.OFF else P.text, animate=win.animate_title)
+        sub = tr(sub_key)
+        if s.error:
+            sub = f"{tr('wfp_error')}: {s.error}"
+        elif s.warning == "no_vpn_client":
+            sub = tr("warn_no_vpn")
+        if sub != self.sub.text():
+            self.sub.setText(sub)
+        alarm = s.state in (State.LEAK, State.BLOCKED) or s.error or s.warning
+        css = f"color: {(P.red_soft if alarm else P.muted).name()};"
+        if css != self.sub.styleSheet():  # setStyleSheet дорогой — только при реальной смене
+            self.sub.setStyleSheet(css)
+        self.btn.setText(tr("btn_off") if s.enabled else tr("btn_on"))
+        self.btn.set_danger(s.state == State.LEAK)
+
+        n = s.net
+        if n.tun_name:
+            self.t_vpn.set(", ".join(n.tun_ips), f"{n.tun_name} · {tr('tun_up') if n.tun_up else tr('tun_down')}",
+                           None, P.accent if n.tun_up else P.red)
+        else:
+            self.t_vpn.set(tr("not_found"), tr("no_tun"), P.red, P.red)
+        if n.via_vpn:
+            self.t_route.set(tr("via_vpn"), f"src {n.route_src}", None, P.accent)
+        elif n.route_src:
+            self.t_route.set(tr("direct"), f"src {n.route_src}", P.red, P.red)
+        else:
+            self.t_route.set(tr("no_net"), tr("no_route"), P.muted, P.dim)
+        mode_txt = tr("mode_system") if s.mode == MODE_SYSTEM else tr("mode_claude")
+        self.t_mode.set(mode_txt, tr("mode_sub_on", n=s.filters) if s.enabled else tr("mode_sub_off"),
+                        None, P.accent if s.enabled else P.dim)
+        self.traffic.push(st.rate[0], st.rate[1], n.tun_name or tr("no_tun"))
+
+        run = {p: os.path.normcase(os.path.abspath(p)) in s.running for p in s.paths}
+        order = sorted(s.paths, key=lambda p: (not run[p], _short(p).lower()))
+        self.chips.set_items([(_short(p), p, run[p]) for p in order])
+        self.sec.set_right(tr("sec_counts", n=len(s.paths), k=sum(run.values()), f=tr("on") if s.enabled else tr("off")),
+                           P.text if s.enabled else P.muted)
+
+
+class StatsPage(Page):
+    def __init__(self):
+        super().__init__()
+        self.v.addWidget(_heading(tr("page_stats")))
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(14)
+        self.grid.setVerticalSpacing(6)
+        self.v.addLayout(self.grid)
+        self.vals: dict[str, ValueLabel] = {}
+        self.groups = []
+        for title, keys in (("c_session", ("s_started", "s_uptime")),
+                            ("c_vpn", ("s_status", "s_since", "s_drops", "s_last_drop", "s_offline")),
+                            ("c_traffic", ("s_down", "s_up", "s_now")),
+                            ("c_prot", ("s_mode", "s_enabled_since", "s_blocked", "s_filters", "s_exe"))):
+            box = QWidget()
+            bl = _vbox(box, 6)
+            bl.addWidget(SectionLabel(tr(title)))
+            card = Card()
+            for k in keys:
+                lab = ValueLabel()
+                self.vals[k] = lab
+                card.add(SettingRow(tr(k), "", lab))
+            bl.addWidget(card)
+            bl.addStretch(1)
+            self.groups.append(box)
+        self._cols = 0
+        self.v.addSpacing(6)
+        self.v.addWidget(SectionLabel(tr("traffic_5m")))
+        self.chart = TrafficPanel(tr("traffic"), tr("peak"), n=301, height=210)
+        self.v.addWidget(self.chart)
+        self.v.addStretch(1)
+        self._place(1)
+
+    def _place(self, cols: int) -> None:
+        if cols == self._cols:
+            return
+        self._cols = cols
+        for g in self.groups:
+            self.grid.removeWidget(g)
+        for i, g in enumerate(self.groups):
+            self.grid.addWidget(g, i // cols, i % cols)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place(2 if min(self.width(), self.max_w) >= 820 else 1)
+
+    def render(self, s: Snapshot, st: SessionStats) -> None:
+        now = time.time()
+        v = self.vals
+        v["s_started"].setText(clock_text(st.started))
+        v["s_uptime"].setText(dur_text(now - st.started))
+        v["s_status"].setText(tr("s_connected") if s.net.via_vpn else tr("s_disconnected"))
+        v["s_status"].set_color(None if s.net.via_vpn else P.red)
+        v["s_since"].setText(f"{clock_text(st.vpn_since)} · {dur_text(now - st.vpn_since)}" if st.vpn_since else "—")
+        v["s_drops"].setText(str(st.drops))
+        v["s_drops"].set_color(P.red if st.drops else None)
+        v["s_last_drop"].setText(clock_text(st.last_drop))
+        v["s_offline"].setText(dur_text(st.offline))
+        v["s_down"].setText(bytes_text(st.rx))
+        v["s_up"].setText(bytes_text(st.tx))
+        v["s_now"].setText(f"↓ {rate_text(st.rate[0])}   ↑ {rate_text(st.rate[1])}")
+        v["s_mode"].setText(tr("opt_system") if s.mode == MODE_SYSTEM else tr("opt_claude"))
+        v["s_enabled_since"].setText(clock_text(st.prot_since) if st.prot_since else tr("s_disabled"))
+        v["s_blocked"].setText(dur_text(st.blocked))
+        v["s_filters"].setText(str(s.filters))
+        run = sum(1 for p in s.paths if os.path.normcase(os.path.abspath(p)) in s.running)
+        v["s_exe"].setText(f"{len(s.paths)} / {run}")
+        self.chart.push(st.rate[0], st.rate[1], s.net.tun_name or tr("no_tun"))
+
+
+class LogsPage(Page):
+    def __init__(self, bridge: LogBridge):
+        super().__init__(scroll=False)
+        self.bridge = bridge
+        self.group = None
+        head = QHBoxLayout()
+        head.addWidget(_heading(tr("page_logs")))
+        head.addStretch(1)
+        for text, fn in ((tr("copy_btn"), self._copy), (tr("clear"), self._clear), (tr("open_file"), self._open)):
+            b = SmallButton(text)
+            b.clicked.connect(fn)
+            head.addWidget(b, 0, Qt.AlignVCenter)
+        self.v.addLayout(head)
+        self.tabs = Segmented([tr("tab_all"), tr("tab_vpn"), tr("tab_wfp"), tr("tab_exe"), tr("tab_err")])
+        self.tabs.changed.connect(self._set_group)
+        self.v.addWidget(self.tabs)
+        self.view = QPlainTextEdit(readOnly=True)
+        self.view.setMaximumBlockCount(1000)
+        self.view.setFont(font("mono", 8.6))
+        self.v.addWidget(self.view, 1)
+        self._fill()
+        bridge.line.connect(self._append)
+
+    def _set_group(self, i: int) -> None:
+        self.group = LOG_GROUPS[i]
+        self._fill()
+
+    def _fill(self) -> None:
+        self.view.clear()
+        for e in self.bridge.entries:
+            if log_match(e, self.group):
+                self.view.appendHtml(log_html(e))
+
+    def _append(self, e: dict) -> None:
+        if log_match(e, self.group):
+            self.view.appendHtml(log_html(e))
+
+    def _copy(self) -> None:
+        QApplication.clipboard().setText(self.view.toPlainText())
+
+    def _clear(self) -> None:
+        self.bridge.entries.clear()
+        self.view.clear()
+
+    def _open(self) -> None:
+        f = guard.APP_DIR / "guard.log"
+        if f.exists():
+            os.startfile(f)
+
+
+class SettingsPage(Page):
+    def __init__(self, win: "MainWindow"):
+        super().__init__(max_w=900)
+        self.win = win
+        self.v.addWidget(_heading(tr("page_settings")))
+
+        def group(title: str) -> Card:
+            self.v.addSpacing(4)
+            self.v.addWidget(SectionLabel(tr(title)))
+            card = Card()
+            self.v.addWidget(card)
+            return card
+
+        g = group("g_protect")
+        self.mode = Select([tr("opt_claude"), tr("opt_system")])
+        self.mode.changed.connect(win.on_mode)
+        g.add(SettingRow(tr("r_mode"), tr("r_mode_hint"), self.mode))
+        self.lan = Switch()
+        self.lan.toggled.connect(win.req_lan.emit)
+        g.add(SettingRow(tr("r_lan"), tr("r_lan_hint"), self.lan))
+        self.notify = Switch()
+        self.notify.set_silent(win.prefs["notify"])
+        self.notify.toggled.connect(win.on_notify)
+        g.add(SettingRow(tr("r_notify"), tr("r_notify_hint"), self.notify))
+        self.auto = Switch()
+        self.auto.set_silent(guard.autostart_enabled())
+        self.auto.toggled.connect(win.on_autostart)
+        g.add(SettingRow(tr("r_autostart"), tr("r_autostart_hint"), self.auto))
+
+        g = group("g_claude")
+        bf, be = SmallButton(tr("add_folder")), SmallButton(tr("add_exe"))
+        bf.clicked.connect(lambda: win.pick_path("custom_paths", folder=True))
+        be.clicked.connect(lambda: win.pick_path("custom_paths", folder=False))
+        g.add(SettingRow(tr("r_custom"), tr("r_custom_hint"), bf, be))
+        self.custom = PathList(tr("custom_empty"))
+        self.custom.removed.connect(lambda p: win.req_list.emit("custom_paths", p, False))
+        g.add(self._padded(self.custom))
+
+        g = group("g_vpn")
+        bv = SmallButton(tr("add_exe"))
+        bv.clicked.connect(lambda: win.pick_path("vpn_apps", folder=False))
+        g.add(SettingRow(tr("r_vpn"), tr("r_vpn_hint"), bv))
+        self.vpn = PathList(tr("vpn_empty"))
+        self.vpn.removed.connect(lambda p: win.req_list.emit("vpn_apps", p, False))
+        g.add(self._padded(self.vpn))
+
+        g = group("g_ui")
+        langs = Select(["Русский", "English"], i18n.LANGS.index(i18n.lang()))
+        langs.changed.connect(lambda i: win.on_lang(i18n.LANGS[i]))
+        g.add(SettingRow(tr("r_lang"), "", langs))
+        themes = Select([tr("th_black"), tr("th_graphite"), tr("th_light")], THEMES.index(P.name))
+        themes.changed.connect(lambda i: win.on_theme(THEMES[i]))
+        g.add(SettingRow(tr("r_theme"), "", themes))
+
+        g = group("g_versions")
+        self.ver: dict[str, ValueLabel] = {}
+        for k, title in (("app", "Claude Guard"), ("desktop", tr("v_desktop")), ("code", tr("v_code")),
+                         ("updated", tr("v_updated"))):
+            self.ver[k] = ValueLabel()
+            g.add(SettingRow(title, "", self.ver[k]))
+        self.ver["app"].setText(guard.__version__)
+
+        g = group("g_other")
+        bo = SmallButton(tr("open"))
+        bo.clicked.connect(lambda: os.startfile(guard.APP_DIR))
+        g.add(SettingRow(tr("r_folder"), str(guard.APP_DIR), bo))
+        bd = SmallButton(tr("drop"), danger=True)
+        bd.clicked.connect(win.on_drop)
+        g.add(SettingRow(tr("r_drop"), tr("r_drop_hint"), bd))
+        self.v.addStretch(1)
+
+    @staticmethod
+    def _padded(w: QWidget) -> QWidget:
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(10, 2, 10, 8)
+        lay.addWidget(w)
+        return box
+
+    def render(self, s: Snapshot) -> None:
+        self.mode.set_index(1 if s.mode == MODE_SYSTEM else 0)
+        if self.lan.isChecked() != s.allow_lan:
+            self.lan.set_silent(s.allow_lan)
+        self.custom.set_items([(p, True) for p in s.custom_paths])
+        self.vpn.set_items([(p, True) for p in s.vpn_apps])
+        self.ver["desktop"].setText(s.versions.get("desktop") or tr("v_none"))
+        self.ver["code"].setText(s.versions.get("code") or tr("v_none"))
+        self.ver["updated"].setText(s.versions_updated or "—")
+
+
+class SideBar(QWidget):
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.setObjectName("side")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedWidth(68)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 14, 8, 12)
+        lay.setSpacing(6)
+        logo = QLabel()
+        logo.setPixmap(monster.icon_for(State.ONLINE).pixmap(34, 34))
+        logo.setAlignment(Qt.AlignCenter)
+        lay.addWidget(logo)
+        lay.addSpacing(14)
+        self.buttons: list[NavButton] = []
+        for i, (kind, key) in enumerate((("home", "nav_home"), ("stats", "nav_stats"), ("logs", "nav_logs"),
+                                         ("settings", "nav_settings"))):
+            b = NavButton(kind, tr(key))
+            b.clicked.connect(lambda _=False, i=i: win.go(i))
+            lay.addWidget(b, 0, Qt.AlignHCenter)
+            self.buttons.append(b)
+        lay.addStretch(1)
+        ver = QLabel(f"v{guard.__version__}")
+        ver.setAlignment(Qt.AlignCenter)
+        ver.setFont(font("mono", 7))
+        ver.setStyleSheet(f"color: {P.dim.name()};")
+        lay.addWidget(ver)
+
+    def select(self, i: int) -> None:
+        for j, b in enumerate(self.buttons):
+            b.setChecked(i == j)
+
+
+# --- окно ---
+
+class MainWindow(QWidget):
+    req_tick = Signal()
+    req_enable = Signal(bool)
+    req_mode = Signal(str)
+    req_lan = Signal(bool)
+    req_list = Signal(str, str, bool)
+    req_drop = Signal()
+
+    def __init__(self, g: guard.Guard, log_bridge: LogBridge):
+        super().__init__()
+        self.setObjectName("root")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setWindowTitle(APP_TITLE)
+        self.prefs = load_prefs()
+        i18n.set_lang(self.prefs["lang"])
+        P.set(self.prefs["theme"])
+        QApplication.instance().setStyleSheet(stylesheet())
+        self.bridge = log_bridge
+        self.stats = SessionStats()
+        self._enabled = g.enabled
+        self._toggle_pending = False
+        self._prev_state: State | None = None
+        self._last: Snapshot | None = None
+        self._tray_hint_shown = False
+        self._quitting = False
+        self._page = 0
+        self.animate_title = False
+        self._root = QHBoxLayout(self)
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self._root.setSpacing(0)
+        self._body: QWidget | None = None
+
+        self.tray = QSystemTrayIcon(self)
+        self.tray_menu = QMenu()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_activated)
+
+        QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
+        QShortcut(QKeySequence("Esc"), self, activated=lambda: self.isFullScreen() and self.showNormal())
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(320)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
+
+        self._build()
+        # первый снимок синхронно — окно открывается уже заполненным
+        self.render(g.tick())
+
+        self._thread = QThread(self)
+        self._worker = GuardWorker(g)
+        self._worker.moveToThread(self._thread)
+        self.req_tick.connect(self._worker.tick)
+        self.req_enable.connect(self._worker.set_enabled)
+        self.req_mode.connect(self._worker.set_mode)
+        self.req_lan.connect(self._worker.set_lan)
+        self.req_list.connect(self._worker.edit_list)
+        self.req_drop.connect(self._worker.drop_all)
+        self._worker.snapshot.connect(self.render)
+        self._worker.toggled.connect(self._on_toggled)
+        self._thread.start()
+        QApplication.instance().aboutToQuit.connect(self._stop_worker)
+        self.timer = QTimer(self, interval=1000, timeout=self.req_tick.emit)
+        self.timer.start()
+
+        self.tray.show()
+        self.setMinimumSize(560, 600)
+        avail = self.screen().availableGeometry().height() if self.screen() else 1000
+        self.resize(600, min(940, avail - 60))
+
+    # --- сборка интерфейса (заново при смене языка/темы) ---
+
+    def _build(self) -> None:
+        if self._body is not None:
+            self._root.removeWidget(self._body)
+            self._body.deleteLater()
+        self._body = QWidget()
+        lay = QHBoxLayout(self._body)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.side = SideBar(self)
+        lay.addWidget(self.side)
+        line = QFrame()
+        line.setObjectName("vline")
+        line.setFixedWidth(1)
+        lay.addWidget(line)
+
+        content = QWidget()
+        cv = _vbox(content, 0)
+        top = QHBoxLayout()
+        top.setContentsMargins(22, 14, 18, 8)
+        names = _vbox(spacing=0)
+        t1 = QLabel("CLAUDE GUARD")
+        t1.setFont(font("display", 15, QFont.Bold, 5))
+        t2 = QLabel("by pxn1kx")
+        t2.setFont(font("mono", 8, QFont.Normal, 2))
+        t2.setStyleSheet(f"color: {P.muted.name()};")
+        names.addWidget(t1)
+        names.addWidget(t2)
+        top.addLayout(names)
+        top.addStretch(1)
+        self.live = LiveDot()
+        top.addWidget(self.live, 0, Qt.AlignVCenter)
+        self.fs_btn = IconButton(tr("fullscreen"))
+        self.fs_btn.set_full(self.isFullScreen())
+        self.fs_btn.clicked.connect(self.toggle_fullscreen)
+        top.addWidget(self.fs_btn, 0, Qt.AlignVCenter)
+        cv.addLayout(top)
+
+        self.stack = QStackedWidget()
+        self.home = HomePage(self)
+        self.statsp = StatsPage()
+        self.logs = LogsPage(self.bridge)
+        self.settings = SettingsPage(self)
+        for p in (self.home, self.statsp, self.logs, self.settings):
+            self.stack.addWidget(p)
+        cv.addWidget(self.stack, 1)
+        lay.addWidget(content, 1)
+        self._root.addWidget(self._body)
+
+        self.tray_menu.clear()
+        self.tray_menu.addAction(QAction(tr("tray_open"), self, triggered=self.show_window))
+        self.tray_toggle = QAction("", self, triggered=self.toggle)
+        self.tray_menu.addAction(self.tray_toggle)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction(QAction(tr("tray_quit"), self, triggered=self.quit))
+
+        self.stack.setCurrentIndex(self._page)
+        self.side.select(self._page)
+        _dark_titlebar(self)
+        if self._last is not None:
+            self._prev_state = None
+            self.render(self._last)
+
+    def go(self, i: int) -> None:
+        self.side.select(i)
+        if i == self._page:
+            return
+        self._page = i
+        self.stack.setCurrentIndex(i)
+        w = self.stack.currentWidget()
+        eff = QGraphicsOpacityEffect(w)
+        w.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b"opacity", w)
+        anim.setDuration(180)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.finished.connect(lambda: w.setGraphicsEffect(None))  # эффект тормозит кастомную отрисовку
+        anim.start()
+
+    # --- реакции настроек ---
+
+    def on_mode(self, i: int) -> None:
+        if i == 0:
+            self.req_mode.emit(MODE_CLAUDE)
+            return
+        apps = sorted({os.path.basename(p) for p in (self._last.vpn_apps if self._last else []) if os.path.isfile(p)})
+        if not apps:
+            QMessageBox.warning(self, APP_TITLE, tr("no_vpn_client"))
+            self.settings.mode.set_index(0)
+            return
+        if QMessageBox.question(self, APP_TITLE, tr("confirm_system", apps=", ".join(apps))) == QMessageBox.Yes:
+            self.req_mode.emit(MODE_SYSTEM)
+        else:
+            self.settings.mode.set_index(0)
+
+    def on_notify(self, on: bool) -> None:
+        self.prefs["notify"] = on
+        save_prefs(self.prefs)
+
+    def on_autostart(self, on: bool) -> None:
+        try:
+            guard.set_autostart(on)
+        except OSError as e:
+            QMessageBox.critical(self, APP_TITLE, f"{tr('autostart')}: {e}")
+            self.settings.auto.set_silent(guard.autostart_enabled())
+
+    def on_lang(self, lang: str) -> None:
+        self.prefs["lang"] = lang
+        save_prefs(self.prefs)
+        i18n.set_lang(lang)
+        self._build()
+
+    def on_theme(self, name: str) -> None:
+        self.prefs["theme"] = name
+        save_prefs(self.prefs)
+        P.set(name)
+        QApplication.instance().setStyleSheet(stylesheet())
+        self._build()
+
+    def on_drop(self) -> None:
+        if QMessageBox.question(self, APP_TITLE, tr("confirm_drop")) == QMessageBox.Yes:
+            self.req_drop.emit()
+
+    def pick_path(self, which: str, folder: bool) -> None:
+        if folder:
+            path = QFileDialog.getExistingDirectory(self, tr("pick_folder"))
+        else:
+            title = tr("pick_vpn") if which == "vpn_apps" else tr("pick_exe")
+            path, _ = QFileDialog.getOpenFileName(self, title, "", "exe (*.exe)")
+        if path:
+            self.req_list.emit(which, os.path.normpath(path), True)
+
+    # --- окно, трей ---
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.WindowStateChange:
+            self.fs_btn.set_full(self.isFullScreen())
+        super().changeEvent(e)
+
+    def toggle(self) -> None:
+        if self._toggle_pending:
+            return
+        self._toggle_pending = True
+        self.home.monster.glitch(380)
+        self.req_enable.emit(not self._enabled)
+
+    def _on_toggled(self, s: Snapshot) -> None:
+        self._toggle_pending = False
+        self.render(s)
+        if s.error:
+            QMessageBox.critical(self, APP_TITLE, f"{tr('wfp_fail')}\n{s.error}")
+
+    def show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def showEvent(self, e):
+        self.setWindowOpacity(0.0)
+        self._fade.stop()
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+        self.home.monster.glitch(300)
+        _dark_titlebar(self)
+        super().showEvent(e)
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.show_window()
+
+    def _notify(self, text: str, warn: bool) -> None:
+        if self.prefs.get("notify", True):
+            self.tray.showMessage(APP_TITLE, text, QSystemTrayIcon.Warning if warn else self.tray.icon(),
+                                  5000 if warn else 3000)
+
+    def _stop_worker(self) -> None:
+        self.timer.stop()
+        if self._thread.isRunning():
+            self._thread.quit()
+            self._thread.wait(3000)
+
+    def quit(self) -> None:
+        self._quitting = True
+        self.tray.hide()
+        self._stop_worker()
+        QApplication.quit()
+
+    def closeEvent(self, e):
+        if self._quitting:
+            e.accept()
+            return
+        e.ignore()
+        self.hide()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self.tray.showMessage(APP_TITLE, tr("tray_hint"), self.tray.icon(), 3000)
+
+    # --- отрисовка состояния ---
+
+    def render(self, s: Snapshot) -> None:
+        if s is not self._last:
+            self.stats.update(s)
+        self._last = s
+        self._enabled = s.enabled
+        first = self._prev_state is None
+        self.animate_title = not first
+        self.home.render(s, self.stats, self)
+        self.statsp.render(s, self.stats)
+        self.settings.render(s)
+        accent = {State.ONLINE: P.accent, State.BLOCKED: P.red, State.OFF: P.muted, State.LEAK: P.red}[s.state]
+        self.live.set_color(accent)
+        if s.state != self._prev_state:
+            if not first:
+                self.home.monster.glitch(480)
+            icon = monster.icon_for(s.state)
+            self.setWindowIcon(icon)
+            self.tray.setIcon(icon)
+        title = tr({State.ONLINE: "st_online", State.BLOCKED: "st_blocked", State.OFF: "st_off",
+                    State.LEAK: "st_leak"}[s.state])
+        self.tray.setToolTip(f"{APP_TITLE}\n{title} — {self.home.sub.text()}")
+        self.tray_toggle.setText(tr("tray_off") if s.enabled else tr("tray_on"))
+
+        prev = self._prev_state
+        if prev is not None and s.state != prev:
+            if s.state in (State.BLOCKED, State.LEAK) and prev in (State.ONLINE, State.OFF):
+                self._notify(self.home.sub.text(), True)
+            elif s.state in (State.ONLINE, State.OFF) and prev in (State.BLOCKED, State.LEAK):
+                self._notify(tr("tray_back"), False)
+        self._prev_state = s.state

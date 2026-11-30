@@ -1,0 +1,185 @@
+<div align="center">
+
+<img src="docs/logo.png" width="120" alt="Claude Guard">
+
+# CLAUDE GUARD
+
+**Kill switch для Claude на Windows: без VPN — ни одного пакета с реального IP**
+
+<sub>by pxn1kx</sub>
+
+[![Release](https://img.shields.io/github/v/release/nau4nayarota-oss/claude-guard?style=flat-square&color=000000&labelColor=1c1c21)](https://github.com/nau4nayarota-oss/claude-guard/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/nau4nayarota-oss/claude-guard/total?style=flat-square&color=000000&labelColor=1c1c21)](https://github.com/nau4nayarota-oss/claude-guard/releases)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-000000?style=flat-square&labelColor=1c1c21&logo=windows)
+![Python](https://img.shields.io/badge/Python-3.14-000000?style=flat-square&labelColor=1c1c21&logo=python)
+![WFP](https://img.shields.io/badge/engine-WFP-ff2340?style=flat-square&labelColor=1c1c21)
+[![License](https://img.shields.io/badge/license-MIT-000000?style=flat-square&labelColor=1c1c21)](LICENSE)
+
+[Скачать](https://github.com/nau4nayarota-oss/claude-guard/releases/latest) · [Как работает](#-как-это-работает) · [Сборка](#-сборка-из-исходников) · [English](#-english)
+
+<img src="docs/home.png" alt="Главный экран" width="100%">
+
+</div>
+
+---
+
+## ⚡ Зачем
+
+VPN отваливается внезапно: переподключение сервера, сон ноутбука, падение клиента. В эти секунды Claude Desktop и Claude Code продолжают ходить в сеть — уже **напрямую, с твоего реального IP**.
+
+Claude Guard ставит фильтры прямо в сетевой стек Windows: процессам Claude разрешено выходить в интернет **только с адреса TUN-адаптера VPN** (и в localhost). Упал VPN — соединение режется ядром в момент попытки, без опроса и без окна утечки. Вернулся VPN — Claude сам переподключается, ничего перезапускать не нужно.
+
+## 🧠 Как это работает
+
+```mermaid
+flowchart LR
+    A["claude.exe<br/>cowork-svc.exe<br/>claude-ssh-proxy.exe …"] -->|connect| W{"WFP<br/>ALE_AUTH_CONNECT"}
+    W -->|"источник = IP TUN"| OK["✓ через VPN"]
+    W -->|loopback| LO["✓ localhost"]
+    W -->|"источник = Ethernet / Wi-Fi"| X["✕ блок"]
+```
+
+- **Windows Filtering Platform напрямую**, а не правила брандмауэра: работает, даже если Windows Firewall выключен.
+- **Persistent-фильтры**: живут в ядре, переживают перезагрузку, падение и закрытие программы. Сама программа нужна, чтобы подхватывать новые версии Claude и показывать статус.
+- **Свой сублейер с максимальным весом** — чужие разрешающие правила не перебивают блок.
+- **Проверка целостности**: раз в 5 секунд фильтры сверяются с WFP; если их кто-то снял — восстанавливаются, событие пишется в журнал.
+
+### Почему не «убивать Claude при смене IP»
+
+| | Убийство процесса по смене внешнего IP | **Claude Guard** |
+|---|---|---|
+| Реакция | после опроса внешнего сервиса (секунды) | мгновенно, в ядре |
+| Утечка при падении VPN | есть: Claude успевает переподключиться напрямую | нет |
+| Что с Claude | убит вместе с дочерними процессами, работа теряется | живёт и сам переподключается |
+| Если программа не запущена | защиты нет | фильтры работают |
+| Внешние запросы | постоянные запросы к сервисам IP | ноль |
+
+## ✨ Возможности
+
+- 🛡 **Два режима**: блокировать без VPN **только Claude** или **весь компьютер** (пропускается только VPN-клиент, DHCP и, по желанию, локальная сеть)
+- 🔍 **Автопоиск** всех exe Claude: Desktop (MSIX, все версии), Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, `chrome-native-host` — плюс свои папки вручную
+- 🌐 **Автоопределение VPN-клиента** (Happ, xray, sing-box, v2ray, clash/mihomo, hiddify, nekobox, AmneziaVPN, WireGuard)
+- 📊 **Статистика**: время на VPN, падения, время без VPN, трафик через туннель, график за 5 минут
+- 📜 **Журнал** с фильтрами: VPN / WFP / EXE / ошибки — видно, падал ли VPN на самом деле
+- 🧾 **Версии Claude** и время последнего обновления
+- 🔔 Уведомления в трее, автозапуск через планировщик (без UAC), сворачивание в трей
+- 🎨 Темы **чёрная / графит / светлая**, языки **RU / EN**, полноэкранный режим (F11)
+
+## 🖼 Скриншоты
+
+<table>
+<tr>
+<td width="50%"><img src="docs/stats.png" alt="Статистика"><br><sub><b>Статистика</b> — VPN, падения, трафик</sub></td>
+<td width="50%"><img src="docs/settings.png" alt="Настройки"><br><sub><b>Настройки</b> — режимы, свои пути, VPN-клиент</sub></td>
+</tr>
+<tr>
+<td><img src="docs/theme-graphite.png" alt="Графит"><br><sub>Тема <b>графит</b></sub></td>
+<td><img src="docs/theme-light.png" alt="Светлая"><br><sub>Тема <b>светлая</b></sub></td>
+</tr>
+<tr>
+<td><img src="docs/home-blocked.png" alt="VPN упал"><br><sub><b>VPN упал</b> — Claude отрезан</sub></td>
+<td><img src="docs/logs.png" alt="Логи"><br><sub><b>Логи</b> с фильтрами</sub></td>
+</tr>
+</table>
+
+Монстр на главной живой: дышит свечением, моргает, следит глазами за курсором; при падении VPN глаза наливаются красным, при выключенной защите — спит.
+
+## 📦 Установка
+
+1. Скачай `ClaudeGuard.exe` из [Releases](https://github.com/nau4nayarota-oss/claude-guard/releases/latest).
+2. Запусти — попросит права администратора (без них WFP не трогается).
+3. Нажми **«Включить защиту»**. Готово.
+
+> [!NOTE]
+> exe не подписан, поэтому SmartScreen и отдельные антивирусы могут ругаться — это типично для сборок PyInstaller. Исходники открыты, собрать exe можно самому (ниже). SHA-256 файла — в описании релиза.
+
+**Проверка**: включи защиту и отключи VPN — Claude потеряет связь, статус станет «ОТРЕЗАН», в журнале появится `VPN упал`. Включи VPN — всё вернётся само.
+
+## 🔧 Сборка из исходников
+
+Нужен Python 3.12+ (разрабатывалось на 3.14).
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
+```
+
+Собрать exe:
+
+```powershell
+pip install pyinstaller==6.22.3
+pyinstaller --noconfirm ClaudeGuard.spec
+```
+
+Результат — `dist\ClaudeGuard.exe` (onefile, манифест `requireAdministrator`, иконка и версия внутри).
+
+## ⚙️ Режимы
+
+| Режим | Что блокируется без VPN | Что остаётся |
+|---|---|---|
+| **Только Claude** | все найденные exe Claude | весь остальной ПК работает как обычно |
+| **Весь компьютер** | весь исходящий трафик | VPN-клиент (прямой выход к серверу), DHCP, loopback, локальная сеть (галка) |
+
+«Весь компьютер» не включится, пока не найден VPN-клиент: иначе фильтр отрезал бы и сам VPN. Перед включением программа показывает, кому будет разрешён прямой выход.
+
+## 📁 Где что лежит
+
+| Путь | Что там |
+|---|---|
+| `%APPDATA%\ClaudeGuard\config.json` | режим, адрес TUN, свои пути, VPN-клиент, версии Claude |
+| `%APPDATA%\ClaudeGuard\ui.json` | тема, язык, уведомления |
+| `%APPDATA%\ClaudeGuard\guard.log` | полный журнал событий |
+| WFP, сублейер `5c7d2a0e-6f1b-4c1e-9a53-c1a0de9a7d01` | сами фильтры |
+
+Снять всё одной кнопкой: **Настройки → Прочее → Снять все фильтры**.
+
+## ⚠️ Ограничения
+
+- Под защитой процессы Claude. Программы, которые Claude Code запускает сам (`git`, `python`, `node`, MCP-серверы), идут в сеть как обычно — для них используй режим **«Весь компьютер»**.
+- Если в правилах маршрутизации VPN-клиента часть доменов идёт `direct`, клиент сам отправит их с реального IP — это вне зоны видимости фильтра. Проверь, что `anthropic.com` и `claude.ai` идут через прокси.
+- В режиме «Только Claude» Claude не видит локальную сеть (адреса 192.168.x.x и т.п.); localhost работает.
+- Только Windows 10/11, нужны права администратора.
+
+## 🗂 Структура
+
+```
+main.py      — точка входа, повышение прав, single instance
+guard.py     — ядро: состояние, синхронизация фильтров, конфиг, автозапуск
+wfp.py       — ctypes-обёртка Windows Filtering Platform
+detect.py    — поиск exe Claude, VPN-клиента, TUN-адаптера, маршрута
+ui.py        — окно, страницы, трей, фоновый поток опроса
+widgets.py   — кастомные виджеты, темы
+monster.py   — анимированный монстр и иконки
+i18n.py      — строки RU/EN
+assets/      — слои монстра, иконка
+```
+
+---
+
+## 🌍 English
+
+**Claude Guard** is a kill switch for Claude on Windows. It installs persistent **Windows Filtering Platform** filters so that Claude processes may reach the internet **only from the VPN's TUN adapter address** (plus localhost). When the VPN drops, connections are blocked in the kernel at the moment they are attempted — no polling, no leak window, no killed processes. When the VPN comes back, Claude reconnects on its own.
+
+**Highlights**
+
+- Works even with Windows Firewall disabled (talks to WFP directly); filters survive reboots and app crashes
+- Two modes: block **Claude only** or the **whole computer** (VPN client, DHCP and optionally LAN stay allowed)
+- Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN client (Happ, xray, sing-box, …)
+- Integrity check every 5 s restores filters removed by anyone else
+- Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
+- Black / graphite / light themes, RU / EN, full-screen mode
+
+**Install**: grab `ClaudeGuard.exe` from [Releases](https://github.com/nau4nayarota-oss/claude-guard/releases/latest), run it (admin rights required), press **Enable protection**.
+
+**Build**: `pip install -r requirements.txt`, `python main.py`; exe — `pyinstaller --noconfirm ClaudeGuard.spec`.
+
+---
+
+<div align="center">
+<sub>Не связан с Anthropic. Claude — товарный знак Anthropic PBC. · Not affiliated with Anthropic. Claude is a trademark of Anthropic PBC.</sub>
+<br><br>
+<img src="docs/logo.png" width="36" alt=""><br>
+<sub><b>pxn1kx</b> · MIT</sub>
+</div>

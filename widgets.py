@@ -1,0 +1,1047 @@
+"""Виджеты в стиле pxn1kx: монохром, глитч, рубленые углы. Цвета берутся из палитры P в момент отрисовки."""
+import math
+import random
+from collections import deque
+
+from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
+                            QVariantAnimation, Signal)
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QMenu, QToolTip, QVBoxLayout, QWidget
+
+from i18n import lang
+
+THEMES = {
+    "black": dict(bg="#000000", side="#050506", panel="#09090b", panel_hi="#111115", line="#1c1c21",
+                  line_hi="#4a4a54", text="#ededf0", muted="#7a7a84", dim="#3a3a42", accent="#f4f4f6",
+                  ink="#000000", red="#ff2340", red_soft="#ff5a6e", log_bg="#050506"),
+    "graphite": dict(bg="#1b1b1f", side="#151518", panel="#24242a", panel_hi="#2c2c33", line="#33333a",
+                     line_hi="#5c5c66", text="#ececf0", muted="#8e8e98", dim="#4c4c55", accent="#ececf0",
+                     ink="#1b1b1f", red="#ff3352", red_soft="#ff6b7d", log_bg="#1f1f24"),
+    "light": dict(bg="#f2f2f5", side="#e8e8ed", panel="#ffffff", panel_hi="#f6f6f9", line="#dedee4",
+                  line_hi="#9a9aa6", text="#121216", muted="#6b6b76", dim="#c2c2cb", accent="#121216",
+                  ink="#ffffff", red="#e0173a", red_soft="#e0173a", log_bg="#ffffff"),
+}
+
+
+class Palette:
+    def __init__(self):
+        self.name = ""
+        self.set("black")
+
+    def set(self, name: str) -> None:
+        self.name = name if name in THEMES else "black"
+        for k, v in THEMES[self.name].items():
+            setattr(self, k, QColor(v))
+
+
+P = Palette()
+GLYPHS = "█▓▒░<>/\\#@$%&*+=?"
+
+
+def font(kind: str = "display", pt: float = 10.0, weight=QFont.Normal, spacing: float = 0.0) -> QFont:
+    f = QFont()
+    f.setFamilies(["Bahnschrift", "Segoe UI"] if kind == "display" else ["Cascadia Mono", "Consolas"])
+    f.setPointSizeF(pt)
+    f.setWeight(weight)
+    if spacing:
+        f.setLetterSpacing(QFont.AbsoluteSpacing, spacing)
+    return f
+
+
+def mix(a: QColor, b: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(round(a.red() + (b.red() - a.red()) * t), round(a.green() + (b.green() - a.green()) * t),
+                  round(a.blue() + (b.blue() - a.blue()) * t), round(a.alpha() + (b.alpha() - a.alpha()) * t))
+
+
+def alpha(c: QColor, a: int) -> QColor:
+    c = QColor(c)
+    c.setAlpha(max(0, min(255, a)))
+    return c
+
+
+def rate_text(bps: float) -> str:
+    return bytes_text(bps) + ("/с" if lang() == "ru" else "/s")
+
+
+def bytes_text(n: float) -> str:
+    units = ("Б", "КБ", "МБ", "ГБ") if lang() == "ru" else ("B", "KB", "MB", "GB")
+    for i, unit in enumerate(units):
+        if n < 1024 or i == len(units) - 1:
+            return f"{n:.0f} {unit}" if i == 0 else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def chamfer(r: QRectF, c: float) -> QPainterPath:
+    """Прямоугольник со срезанными верхним левым и нижним правым углами."""
+    p = QPainterPath()
+    p.moveTo(r.left() + c, r.top())
+    p.lineTo(r.right(), r.top())
+    p.lineTo(r.right(), r.bottom() - c)
+    p.lineTo(r.right() - c, r.bottom())
+    p.lineTo(r.left(), r.bottom())
+    p.lineTo(r.left(), r.top() + c)
+    p.closeSubpath()
+    return p
+
+
+def _visible(w: QWidget) -> bool:
+    win = w.window()
+    return w.isVisible() and win.isVisible() and not win.isMinimized()
+
+
+class HoverMixin:
+    """Плавное значение 0..1 при наведении — для подсветки рамок."""
+
+    def _init_hover(self, ms: int = 220) -> None:
+        self._hover = 0.0
+        self._hanim = QVariantAnimation(self)
+        self._hanim.setDuration(ms)
+        self._hanim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hanim.valueChanged.connect(self._on_hover)
+
+    def _on_hover(self, v) -> None:
+        self._hover = float(v)
+        self.update()
+
+    def _hover_to(self, to: float) -> None:
+        self._hanim.stop()
+        self._hanim.setStartValue(self._hover)
+        self._hanim.setEndValue(to)
+        self._hanim.start()
+
+    def enterEvent(self, e):
+        self._hover_to(1.0)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover_to(0.0)
+        super().leaveEvent(e)
+
+
+# --- иконки бокового меню ---
+
+def draw_icon(p: QPainter, kind: str, c: QPointF, s: float, color: QColor) -> None:
+    p.save()
+    p.setPen(QPen(color, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    x, y = c.x(), c.y()
+    if kind == "home":  # щит
+        path = QPainterPath(QPointF(x, y - s))
+        path.lineTo(x + s * 0.85, y - s * 0.62)
+        path.cubicTo(x + s * 0.85, y + s * 0.2, x + s * 0.45, y + s * 0.75, x, y + s)
+        path.cubicTo(x - s * 0.45, y + s * 0.75, x - s * 0.85, y + s * 0.2, x - s * 0.85, y - s * 0.62)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(x - s * 0.32, y), QPointF(x - s * 0.05, y + s * 0.3))
+        p.drawLine(QPointF(x - s * 0.05, y + s * 0.3), QPointF(x + s * 0.4, y - s * 0.25))
+    elif kind == "stats":
+        p.drawLine(QPointF(x - s, y + s * 0.85), QPointF(x + s, y + s * 0.85))
+        pts = [QPointF(x - s * 0.9, y + s * 0.4), QPointF(x - s * 0.35, y - s * 0.1), QPointF(x + s * 0.1, y + s * 0.25),
+               QPointF(x + s * 0.85, y - s * 0.7)]
+        for a, b in zip(pts, pts[1:]):
+            p.drawLine(a, b)
+        p.setBrush(color)
+        p.drawEllipse(pts[-1], 1.6, 1.6)
+    elif kind == "logs":
+        p.drawRoundedRect(QRectF(x - s, y - s * 0.8, 2 * s, 1.6 * s), 2.5, 2.5)
+        p.drawLine(QPointF(x - s * 0.55, y - s * 0.3), QPointF(x - s * 0.2, y))
+        p.drawLine(QPointF(x - s * 0.2, y), QPointF(x - s * 0.55, y + s * 0.3))
+        p.drawLine(QPointF(x + s * 0.05, y + s * 0.32), QPointF(x + s * 0.55, y + s * 0.32))
+    elif kind == "settings":  # шестерёнка
+        p.drawEllipse(c, s * 0.32, s * 0.32)
+        p.drawEllipse(c, s * 0.68, s * 0.68)
+        p.setPen(QPen(color, 2.6, Qt.SolidLine, Qt.FlatCap))
+        for i in range(8):
+            a = i * math.pi / 4
+            p.drawLine(QPointF(x + math.cos(a) * s * 0.68, y + math.sin(a) * s * 0.68),
+                       QPointF(x + math.cos(a) * s * 0.98, y + math.sin(a) * s * 0.98))
+    p.restore()
+
+
+class NavButton(HoverMixin, QAbstractButton):
+    def __init__(self, kind: str, tip: str):
+        super().__init__()
+        self._init_hover(180)
+        self.kind = kind
+        self.setCheckable(True)
+        self.setToolTip(tip)
+        self.setFixedSize(52, 48)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(4, 3, -4, -3)
+        on = self.isChecked()
+        if on or self._hover > 0.01:
+            p.setPen(Qt.NoPen)
+            p.setBrush(P.panel_hi if on else alpha(P.panel_hi, int(255 * self._hover)))
+            p.drawRoundedRect(r, 6, 6)
+        if on:
+            p.setBrush(P.accent)
+            p.drawRoundedRect(QRectF(0, r.center().y() - 9, 3, 18), 1.5, 1.5)
+        col = P.text if on else mix(P.muted, P.text, self._hover)
+        draw_icon(p, self.kind, QPointF(r.center()), 9.5, col)
+
+
+# --- заголовок, кнопки ---
+
+class GlitchTitle(QWidget):
+    """Крупный заголовок состояния: при смене текст «расшифровывается» из мусорных символов."""
+
+    def __init__(self):
+        super().__init__()
+        self.pt = 21.0
+        self.setFixedHeight(42)
+        self._text = self._shown = ""
+        self.color = QColor(P.text)
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._t0 = 0
+        self._dur = 1
+        self._timer = QTimer(self, interval=33, timeout=self._step)
+
+    def set_pt(self, pt: float) -> None:
+        if pt != self.pt:
+            self.pt = pt
+            self.setFixedHeight(int(pt * 2))
+            self.update()
+
+    def set_text(self, text: str, color: QColor, animate: bool = True) -> None:
+        changed = text != self._text
+        self._text, self.color = text, QColor(color)
+        if changed and animate:
+            self.glitch(650)
+        else:
+            self._shown = text
+            self.update()
+
+    def glitch(self, ms: int) -> None:
+        self._t0, self._dur = self._clock.elapsed(), max(1, ms)
+        self._timer.start()
+
+    def _progress(self) -> float:
+        return min(1.0, (self._clock.elapsed() - self._t0) / self._dur)
+
+    def _step(self) -> None:
+        pr = self._progress()
+        solved = int(len(self._text) * pr)
+        self._shown = self._text[:solved] + "".join(
+            " " if ch == " " else random.choice(GLYPHS) for ch in self._text[solved:])
+        if pr >= 1:
+            self._shown = self._text
+            self._timer.stop()
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        sp = self.pt / 3
+        p.setFont(font("display", self.pt, QFont.Bold, sp))
+        r = QRectF(self.rect()).translated(sp / 2, 0)  # letter-spacing добавляет хвост справа
+        if self._timer.isActive():
+            amp = 7 * (1 - self._progress()) + 1
+            mode = QPainter.CompositionMode_Plus if P.bg.lightness() < 128 else QPainter.CompositionMode_Multiply
+            p.setCompositionMode(mode)
+            p.setPen(QColor(255, 25, 60, 190))
+            p.drawText(r.translated(-amp + random.uniform(-1, 1), 0), Qt.AlignCenter, self._shown)
+            p.setPen(QColor(30, 220, 255, 150))
+            p.drawText(r.translated(amp, random.uniform(-1, 1)), Qt.AlignCenter, self._shown)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setPen(self.color)
+        p.drawText(r, Qt.AlignCenter, self._shown)
+
+
+def _power_icon(p: QPainter, c: QPointF, r: float, color: QColor) -> None:
+    p.setPen(QPen(color, 2.0, Qt.SolidLine, Qt.RoundCap))
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), 120 * 16, 300 * 16)
+    p.drawLine(QPointF(c.x(), c.y() - r - 1.5), QPointF(c.x(), c.y() - r * 0.15))
+
+
+class GlitchButton(HoverMixin, QAbstractButton):
+    """Большая кнопка: при наведении заливка проезжает слева направо, содержимое инвертируется."""
+
+    def __init__(self, text: str = ""):
+        super().__init__()
+        self._init_hover(300)
+        self.setText(text)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(52)
+        self.danger = False
+        self._jit = 0
+        self._jit_timer = QTimer(self, interval=30, timeout=self._jit_step)
+
+    def sizeHint(self) -> QSize:
+        # без этого при выравнивании по центру layout отдаёт кнопке нулевую ширину
+        return QSize(620, 52)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(280, 52)
+
+    def set_danger(self, on: bool) -> None:
+        if on != self.danger:
+            self.danger = on
+            self.update()
+
+    def mousePressEvent(self, e):
+        self._jit = 7
+        self._jit_timer.start()
+        super().mousePressEvent(e)
+
+    def _jit_step(self) -> None:
+        self._jit -= 1
+        if self._jit <= 0:
+            self._jit_timer.stop()
+        self.update()
+
+    def _content(self, p: QPainter, r: QRectF, color: QColor, dx: float) -> None:
+        sp = 4.5
+        f = font("display", 11.5, QFont.DemiBold, sp)
+        p.setFont(f)
+        tw = QFontMetricsF(f).horizontalAdvance(self.text()) - sp
+        x0 = r.center().x() - (30 + tw) / 2 + dx
+        _power_icon(p, QPointF(x0 + 8, r.center().y() + 1), 7, color)
+        p.setPen(color)
+        p.drawText(QRectF(x0 + 30, r.top(), tw + sp + 4, r.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        acc = P.red if self.danger else P.accent
+        ink = QColor("#ffffff") if self.danger else P.ink
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 13)
+        p.fillPath(path, P.panel)
+        w = r.width() * self._hover
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(QRectF(r.left(), r.top(), w, r.height()), acc)
+        p.restore()
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(acc, 1))
+        p.drawPath(path)
+        p.setPen(QPen(alpha(acc, 120), 2))
+        p.drawLine(QPointF(r.right() - 18, r.top() + 4), QPointF(r.right() - 4, r.top() + 4))
+        p.drawLine(QPointF(r.left() + 4, r.bottom() - 4), QPointF(r.left() + 18, r.bottom() - 4))
+        dx = random.uniform(-5, 5) if self._jit > 0 else 0.0
+        p.save()
+        p.setClipRect(QRectF(r.left() + w, r.top(), r.width() - w + 1, r.height()))
+        self._content(p, r, acc, dx)
+        p.restore()
+        p.save()
+        p.setClipRect(QRectF(r.left(), r.top(), w, r.height()))
+        self._content(p, r, ink, dx)
+        p.restore()
+
+
+class SmallButton(HoverMixin, QAbstractButton):
+    """Небольшая контурная кнопка для настроек и логов."""
+
+    def __init__(self, text: str, danger: bool = False):
+        super().__init__()
+        self._init_hover(160)
+        self.setText(text)
+        self.danger = danger
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(30)
+        self._f = font("mono", 7.8, QFont.Bold, 1.6)
+
+    def sizeHint(self) -> QSize:
+        return QSize(int(QFontMetricsF(self._f).horizontalAdvance(self.text())) + 30, 30)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        acc = P.red if self.danger else P.accent
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 7)
+        p.fillPath(path, mix(P.panel_hi, acc, self._hover))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(mix(P.line_hi, acc, self._hover), 1))
+        p.drawPath(path)
+        p.setFont(self._f)
+        p.setPen(mix(acc if self.danger else P.text, QColor("#ffffff") if self.danger else P.ink, self._hover))
+        p.drawText(r.translated(0.8, 0), Qt.AlignCenter, self.text())
+
+
+class IconButton(HoverMixin, QAbstractButton):
+    """Квадратная кнопка-уголки для полноэкранного режима."""
+
+    def __init__(self, tip: str):
+        super().__init__()
+        self._init_hover(160)
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tip)
+        self.full = False
+
+    def set_full(self, on: bool) -> None:
+        self.full = on
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
+        p.setBrush(mix(P.panel, P.panel_hi, self._hover))
+        p.drawPath(chamfer(r, 6))
+        p.setPen(QPen(mix(P.muted, P.text, self._hover), 1.6, Qt.SolidLine, Qt.SquareCap))
+        a, b, L = 8.5, 19.5, 4.0
+        d = -L if self.full else L  # «развернуть» — уголки наружу, «свернуть» — внутрь
+        for cx, cy, sx, sy in ((a, a, 1, 1), (b, a, -1, 1), (a, b, 1, -1), (b, b, -1, -1)):
+            if self.full:
+                cx, cy = cx + sx * L, cy + sy * L
+            p.drawLine(QPointF(cx, cy), QPointF(cx + sx * d, cy))
+            p.drawLine(QPointF(cx, cy), QPointF(cx, cy + sy * d))
+
+
+# --- плитки и графики ---
+
+class StatTile(HoverMixin, QWidget):
+    """Плитка: подпись, значение, пояснение, индикатор."""
+
+    def __init__(self, label: str):
+        super().__init__()
+        self._init_hover()
+        self.setFixedHeight(74)
+        self.label = label.upper()
+        self.value = self.sub = ""
+        self.value_color: QColor | None = None
+        self.dot: QColor | None = None
+
+    def set(self, value: str, sub: str = "", value_color: QColor | None = None, dot: QColor | None = None) -> None:
+        self.value, self.sub, self.value_color, self.dot = value, sub, value_color, dot
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 10)
+        p.fillPath(path, mix(P.panel, P.panel_hi, self._hover))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
+        p.drawPath(path)
+        p.setFont(font("mono", 7.4, QFont.Normal, 2.2))
+        p.setPen(P.muted)
+        p.drawText(QPointF(r.left() + 14, r.top() + 20), self.label)
+        if self.dot is not None:
+            c = QPointF(r.right() - 16, r.top() + 16)
+            p.setPen(Qt.NoPen)
+            p.setBrush(alpha(self.dot, 45))
+            p.drawEllipse(c, 6.5, 6.5)
+            p.setBrush(self.dot)
+            p.drawEllipse(c, 3, 3)
+        vf = font("display", 13, QFont.DemiBold, 1.0)
+        p.setFont(vf)
+        p.setPen(self.value_color or P.text)
+        p.drawText(QPointF(r.left() + 14, r.top() + 44),
+                   QFontMetricsF(vf).elidedText(self.value, Qt.ElideRight, r.width() - 28))
+        sf = font("mono", 7.8)
+        p.setFont(sf)
+        p.setPen(P.muted)
+        p.drawText(QPointF(r.left() + 14, r.top() + 62),
+                   QFontMetricsF(sf).elidedText(self.sub, Qt.ElideRight, r.width() - 28))
+
+
+def _smooth(path: QPainterPath, pts: list[QPointF]) -> None:
+    path.moveTo(pts[0])
+    for a, b in zip(pts, pts[1:]):
+        path.quadTo(a, QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2))
+    path.lineTo(pts[-1])
+
+
+class TrafficPanel(HoverMixin, QWidget):
+    """Скорость по TUN слева, справа график, который плавно едет между замерами."""
+
+    def __init__(self, label: str, peak_word: str, n: int = 61, height: int = 100):
+        super().__init__()
+        self._init_hover()
+        self.N = n
+        self.label, self.peak_word = label, peak_word
+        self.setFixedHeight(height)
+        self.rx: deque = deque(maxlen=n)
+        self.tx: deque = deque(maxlen=n)
+        self.rx_text = self.tx_text = "—"
+        self.sub = ""
+        self._mx = 8192.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._t_push = 0
+        self._timer = QTimer(self, interval=33, timeout=lambda: _visible(self) and self.update())
+        self._timer.start()
+
+    def push(self, rx: float, tx: float, sub: str) -> None:
+        self.rx.append(rx)
+        self.tx.append(tx)
+        self.rx_text, self.tx_text, self.sub = rate_text(rx), rate_text(tx), sub
+        self._t_push = self._clock.elapsed()
+
+    def _points(self, vals, area: QRectF, frac: float) -> list[QPointF]:
+        step = area.width() / (self.N - 2)
+        n = len(vals)
+        pts = [QPointF(area.right() - (n - 1 - i + frac) * step, area.bottom() - min(1.0, v / self._mx) * area.height())
+               for i, v in enumerate(vals)]
+        pts.append(QPointF(area.right(), pts[-1].y()))
+        return pts
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 10)
+        p.fillPath(path, mix(P.panel, P.panel_hi, self._hover))
+
+        p.setFont(font("mono", 7.4, QFont.Normal, 2.2))
+        p.setPen(P.muted)
+        p.drawText(QPointF(r.left() + 14, r.top() + 20), self.label)
+        vf = font("display", 13, QFont.DemiBold, 0.6)
+        p.setFont(vf)
+        p.setPen(P.text)
+        p.drawText(QPointF(r.left() + 14, r.top() + 45), f"↓ {self.rx_text}")
+        p.setPen(P.red_soft)
+        p.drawText(QPointF(r.left() + 14, r.top() + 67), f"↑ {self.tx_text}")
+        p.setFont(font("mono", 7.8))
+        p.setPen(P.muted)
+        p.drawText(QPointF(r.left() + 14, r.top() + 87), self.sub)
+
+        split = r.left() + 160
+        area = QRectF(split + 14, r.top() + 22, r.right() - split - 28, r.height() - 36)
+        p.setPen(QPen(P.line, 1))
+        p.drawLine(QPointF(split, r.top() + 14), QPointF(split, r.bottom() - 14))
+        p.setPen(QPen(P.line, 1, Qt.DashLine))
+        for i in range(4):
+            y = area.top() + area.height() * i / 3
+            p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+
+        if self.rx:
+            target = max(max(self.rx), max(self.tx), 8192.0) * 1.25
+            self._mx += (target - self._mx) * 0.08
+            frac = min(1.0, (self._clock.elapsed() - self._t_push) / 1000)
+            p.save()
+            p.setClipRect(area.adjusted(0, -4, 0, 1))
+            rx_pts = self._points(self.rx, area, frac)
+            line = QPainterPath()
+            _smooth(line, rx_pts)
+            fill = QPainterPath(line)
+            fill.lineTo(area.right(), area.bottom())
+            fill.lineTo(rx_pts[0].x(), area.bottom())
+            fill.closeSubpath()
+            grad = QLinearGradient(0, area.top(), 0, area.bottom())
+            grad.setColorAt(0, alpha(P.text, 55))
+            grad.setColorAt(1, alpha(P.text, 0))
+            p.fillPath(fill, grad)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(alpha(P.text, 210), 1.5))
+            p.drawPath(line)
+            tx_line = QPainterPath()
+            tx_pts = self._points(self.tx, area, frac)
+            _smooth(tx_line, tx_pts)
+            p.setPen(QPen(alpha(P.red_soft, 200), 1.3))
+            p.drawPath(tx_line)
+            p.restore()
+            p.setPen(Qt.NoPen)
+            for pt, col in ((rx_pts[-1], P.text), (tx_pts[-1], P.red_soft)):
+                p.setBrush(alpha(col, 50))
+                p.drawEllipse(pt, 5, 5)
+                p.setBrush(col)
+                p.drawEllipse(pt, 2.2, 2.2)
+            p.setFont(font("mono", 6.8, QFont.Normal, 1))
+            p.setPen(P.muted)
+            p.drawText(QRectF(area.left(), r.top() + 6, area.width(), 14), Qt.AlignRight | Qt.AlignVCenter,
+                       f"{self.peak_word} {rate_text(self._mx / 1.25)}")
+
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
+        p.drawPath(path)
+
+
+class Chips(QWidget):
+    """Список exe плашками; у запущенных пульсирует точка. Полный путь — во всплывающей подсказке."""
+
+    H = 30.0
+
+    def __init__(self):
+        super().__init__()
+        self.items: list[tuple[str, str, bool]] = []
+        self._rects: list[QRectF] = []
+        self._f = font("mono", 9, QFont.Normal, 0.2)
+        self._hover_i = -1
+        self.setMouseTracking(True)
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self, interval=40, timeout=self._pulse)
+        self._timer.start()
+
+    def set_items(self, items: list[tuple[str, str, bool]]) -> None:
+        if items != self.items:
+            self.items = list(items)
+            self._relayout()
+
+    def _relayout(self) -> None:
+        fm = QFontMetricsF(self._f)
+        x = y = 0.0
+        gap, width = 7.0, max(100, self.width())
+        rects = []
+        for text, _, _ in self.items:
+            w = fm.horizontalAdvance(text) + 38
+            if x > 0 and x + w > width:
+                x, y = 0.0, y + self.H + gap
+            rects.append(QRectF(x, y, w, self.H))
+            x += w + gap
+        self._rects = rects
+        self.setFixedHeight(int(y + self.H + 1) if rects else 0)
+        self.update()
+
+    def resizeEvent(self, e):
+        self._relayout()
+
+    def _pulse(self) -> None:
+        if _visible(self) and any(run for _, _, run in self.items):
+            self.update()
+
+    def _index_at(self, pos: QPointF) -> int:
+        return next((i for i, r in enumerate(self._rects) if r.contains(pos)), -1)
+
+    def mouseMoveEvent(self, e):
+        i = self._index_at(e.position())
+        if i != self._hover_i:
+            self._hover_i = i
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover_i = -1
+        self.update()
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            i = self._index_at(QPointF(e.pos()))
+            if i >= 0:
+                QToolTip.showText(e.globalPos(), self.items[i][1], self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setFont(self._f)
+        ph = self._clock.elapsed() / 1000
+        for i, ((text, _, run), r) in enumerate(zip(self.items, self._rects)):
+            hov = i == self._hover_i
+            rr = r.adjusted(0.5, 0.5, -0.5, -0.5)
+            path = chamfer(rr, 7)
+            p.fillPath(path, P.panel_hi if hov or run else P.panel)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(P.line_hi if hov else (P.dim if run else P.line), 1))
+            p.drawPath(path)
+            c = QPointF(rr.left() + 14, rr.center().y())
+            if run:
+                a = 0.5 + 0.5 * math.sin(ph * 3.2 + i * 0.9)
+                p.setPen(Qt.NoPen)
+                p.setBrush(alpha(P.accent, int(25 + 80 * a)))
+                p.drawEllipse(c, 6.5, 6.5)
+                p.setBrush(P.accent)
+                p.drawEllipse(c, 3.1, 3.1)
+            else:
+                p.setPen(QPen(P.dim, 1.2))
+                p.drawEllipse(c, 3.1, 3.1)
+            p.setPen(P.text if run or hov else P.muted)
+            p.drawText(rr.adjusted(26, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+
+
+class LiveDot(QWidget):
+    """Пульсирующий индикатор «LIVE» в шапке."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(66, 22)
+        self.color = QColor(P.accent)
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self, interval=33, timeout=lambda: _visible(self) and self.update())
+        self._timer.start()
+
+    def set_color(self, c: QColor) -> None:
+        self.color = QColor(c)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = (self._clock.elapsed() / 1000 % 1.6) / 1.6
+        c = QPointF(8, self.height() / 2)
+        p.setPen(QPen(alpha(self.color, int(170 * (1 - t))), 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(c, 3 + 7 * t, 3 + 7 * t)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.color)
+        p.drawEllipse(c, 3.2, 3.2)
+        p.setFont(font("mono", 7.4, QFont.Bold, 2.5))
+        p.setPen(self.color)
+        p.drawText(QRectF(20, 0, self.width() - 20, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "LIVE")
+
+
+class SectionLabel(QWidget):
+    def __init__(self, text: str):
+        super().__init__()
+        self.text = f"// {text.upper()}"
+        self.right = ""
+        self.right_color: QColor | None = None
+        self.setFixedHeight(18)
+
+    def set_right(self, text: str, color: QColor | None = None) -> None:
+        self.right, self.right_color = text, color
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        f = font("mono", 7.6, QFont.Normal, 2.4)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        p.setPen(P.muted)
+        p.drawText(QRectF(self.rect()), Qt.AlignVCenter | Qt.AlignLeft, self.text)
+        x0 = fm.horizontalAdvance(self.text) + 10
+        x1 = self.width()
+        if self.right:
+            p.setPen(self.right_color or P.muted)
+            p.drawText(QRectF(self.rect()), Qt.AlignVCenter | Qt.AlignRight, self.right)
+            x1 = self.width() - fm.horizontalAdvance(self.right) - 10
+        p.setPen(QPen(P.line, 1))
+        p.drawLine(QPointF(x0, self.height() / 2 + 0.5), QPointF(x1, self.height() / 2 + 0.5))
+
+
+class Switch(QAbstractButton):
+    """Тумблер с плавным ходом ручки."""
+
+    def __init__(self, text: str = ""):
+        super().__init__()
+        self.setText(text)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(22)
+        self._pos = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._set_pos)
+        self.toggled.connect(self._go)
+        if not text:
+            self.setFixedWidth(38)
+
+    def set_silent(self, on: bool) -> None:
+        self.blockSignals(True)
+        self.setChecked(on)
+        self.blockSignals(False)
+        self._pos = 1.0 if on else 0.0
+        self.update()
+
+    def _set_pos(self, v) -> None:
+        self._pos = float(v)
+        self.update()
+
+    def _go(self, on: bool) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if on else 0.0)
+        self._anim.start()
+
+    def sizeHint(self) -> QSize:
+        if not self.text():
+            return QSize(38, 22)
+        return QSize(int(QFontMetricsF(font("mono", 7.8, QFont.Normal, 2)).horizontalAdvance(self.text())) + 58, 22)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = self._pos
+        track = QRectF(0.5, 3.5, 34, 15)
+        p.setPen(QPen(mix(P.dim, P.accent, t), 1))
+        p.setBrush(mix(P.panel_hi, P.accent, t))
+        p.drawRoundedRect(track, 7.5, 7.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(mix(P.muted, P.ink, t))
+        p.drawEllipse(QPointF(track.left() + 7.5 + t * 19, track.center().y()), 4.6, 4.6)
+        if self.text():
+            p.setFont(font("mono", 7.8, QFont.Normal, 2))
+            p.setPen(mix(P.muted, P.text, t))
+            p.drawText(QRectF(46, 0, self.width() - 46, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+
+
+# --- настройки ---
+
+class Select(HoverMixin, QAbstractButton):
+    """Выпадающий список в стиле интерфейса: текущий вариант + шеврон, по клику меню."""
+    changed = Signal(int)
+
+    def __init__(self, options: list[str], index: int = 0):
+        super().__init__()
+        self._init_hover(160)
+        self.options, self.index = list(options), index
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setMinimumWidth(190)
+        self.clicked.connect(self._open)
+
+    def set_index(self, i: int) -> None:
+        self.index = i
+        self.update()
+
+    def _open(self) -> None:
+        m = QMenu(self)
+        m.setMinimumWidth(self.width())
+        for i, o in enumerate(self.options):
+            a = m.addAction(("●  " if i == self.index else "    ") + o)
+            a.triggered.connect(lambda _=False, i=i: self._pick(i))
+        m.exec(self.mapToGlobal(QPoint(0, self.height() + 2)))
+
+    def _pick(self, i: int) -> None:
+        if i != self.index:
+            self.index = i
+            self.update()
+            self.changed.emit(i)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 7)
+        p.fillPath(path, mix(P.panel_hi, P.line, self._hover * 0.6))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
+        p.drawPath(path)
+        p.setFont(font("display", 10))
+        p.setPen(P.text)
+        p.drawText(r.adjusted(12, 0, -30, 0), Qt.AlignVCenter | Qt.AlignLeft, self.options[self.index])
+        c = QPointF(r.right() - 15, r.center().y())
+        p.setPen(QPen(P.muted, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(c.x() - 4, c.y() - 2), QPointF(c.x(), c.y() + 2))
+        p.drawLine(QPointF(c.x(), c.y() + 2), QPointF(c.x() + 4, c.y() - 2))
+
+
+class Card(QWidget):
+    """Карточка-группа: рамка с рублеными углами, внутри строки с разделителями."""
+
+    def __init__(self):
+        super().__init__()
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(1, 1, 1, 1)
+        self.lay.setSpacing(0)
+
+    def add(self, w: QWidget) -> QWidget:
+        self.lay.addWidget(w)
+        return w
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 10)
+        p.fillPath(path, P.panel)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(P.line, 1))
+        p.drawPath(path)
+        p.setPen(QPen(P.line, 1))
+        for i in range(self.lay.count() - 1):
+            w = self.lay.itemAt(i).widget()
+            if w is not None and w.isVisible():
+                y = w.geometry().bottom() + 0.5
+                p.drawLine(QPointF(r.left() + 14, y), QPointF(r.right() - 14, y))
+
+
+class SettingRow(HoverMixin, QWidget):
+    """Строка настройки: заголовок и подсказка слева, элементы управления справа."""
+
+    def __init__(self, title: str, hint: str = "", *controls: QWidget, vertical: bool = False):
+        super().__init__()
+        self._init_hover(160)
+        outer = QVBoxLayout(self) if vertical else QHBoxLayout(self)
+        outer.setContentsMargins(16, 11, 16, 11)
+        outer.setSpacing(10 if vertical else 14)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        self.title = QLabel(title)
+        self.title.setFont(font("display", 10.5))
+        self.title.setStyleSheet(f"color: {P.text.name()}; background: transparent;")
+        texts.addWidget(self.title)
+        if hint:
+            h = QLabel(hint)
+            h.setWordWrap(True)
+            h.setFont(font("mono", 7.8))
+            h.setStyleSheet(f"color: {P.muted.name()}; background: transparent;")
+            texts.addWidget(h)
+        outer.addLayout(texts, 1)
+        if controls:
+            box = QHBoxLayout()
+            box.setSpacing(8)
+            if vertical:
+                box.addStretch(0)
+            for c in controls:
+                box.addWidget(c, 0, Qt.AlignVCenter)
+            outer.addLayout(box)
+
+    def paintEvent(self, e):
+        if self._hover > 0.01:
+            p = QPainter(self)
+            p.fillRect(QRectF(self.rect()).adjusted(1, 0, -1, 0), alpha(P.panel_hi, int(255 * self._hover)))
+
+
+class ValueLabel(QLabel):
+    def __init__(self, text: str = "—"):
+        super().__init__(text)
+        self._color = ""
+        self.setFont(font("mono", 9.4))
+        self.set_color(None)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+    def set_color(self, c: QColor | None) -> None:
+        name = (c or P.text).name()
+        if name != self._color:  # setStyleSheet дорогой — только при реальной смене
+            self._color = name
+            self.setStyleSheet(f"color: {name}; background: transparent;")
+
+    def setText(self, text: str) -> None:
+        if text != self.text():
+            super().setText(text)
+
+
+class PathList(QWidget):
+    """Список путей с крестиком удаления; полный путь во всплывающей подсказке."""
+    removed = Signal(str)
+    ROW = 30
+
+    def __init__(self, empty_text: str):
+        super().__init__()
+        self.empty_text = empty_text
+        self.items: list[tuple[str, bool]] = []
+        self._hover = (-1, False)
+        self._f = font("mono", 8.4)
+        self.setMouseTracking(True)
+        self.setFixedHeight(self.ROW)
+
+    def set_items(self, items: list[tuple[str, bool]]) -> None:
+        if items != self.items:
+            self.items = list(items)
+            self.setFixedHeight(max(1, len(items)) * self.ROW)
+            self.update()
+
+    def _at(self, pos: QPointF) -> tuple[int, bool]:
+        i = int(pos.y() // self.ROW)
+        if 0 <= i < len(self.items):
+            return i, pos.x() > self.width() - 34 and self.items[i][1]
+        return -1, False
+
+    def mouseMoveEvent(self, e):
+        h = self._at(e.position())
+        if h != self._hover:
+            self._hover = h
+            self.setCursor(Qt.PointingHandCursor if h[1] else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = (-1, False)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        i, on_x = self._at(e.position())
+        if on_x:
+            self.removed.emit(self.items[i][0])
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            i, _ = self._at(QPointF(e.pos()))
+            if i >= 0:
+                QToolTip.showText(e.globalPos(), self.items[i][0], self)
+            return True
+        return super().event(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setFont(self._f)
+        fm = QFontMetricsF(self._f)
+        if not self.items:
+            p.setPen(P.muted)
+            p.drawText(QRectF(self.rect()).adjusted(4, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, self.empty_text)
+            return
+        for i, (path, removable) in enumerate(self.items):
+            r = QRectF(0, i * self.ROW, self.width(), self.ROW).adjusted(0, 2, 0, -2)
+            if i == self._hover[0]:
+                p.fillRect(r, P.panel_hi)
+            p.setPen(P.text)
+            p.drawText(r.adjusted(8, 0, -40, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                       fm.elidedText(path, Qt.ElideMiddle, r.width() - 48))
+            if removable:
+                hx = i == self._hover[0] and self._hover[1]
+                c = QPointF(r.right() - 17, r.center().y())
+                p.setPen(QPen(P.red if hx else P.muted, 1.6, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(c + QPointF(-4, -4), c + QPointF(4, 4))
+                p.drawLine(c + QPointF(-4, 4), c + QPointF(4, -4))
+
+
+class Segmented(QWidget):
+    """Вкладки-переключатель (как фильтры логов в Happ)."""
+    changed = Signal(int)
+
+    def __init__(self, labels: list[str]):
+        super().__init__()
+        self.labels = labels
+        self.index = 0
+        self._hover = -1
+        self._f = font("display", 10)
+        self.setFixedHeight(34)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        fm = QFontMetricsF(self._f)
+        self._w = [fm.horizontalAdvance(t) + 34 for t in labels]
+        self.setFixedWidth(int(sum(self._w)) + 2)
+
+    def _at(self, x: float) -> int:
+        acc = 1.0
+        for i, w in enumerate(self._w):
+            if acc <= x < acc + w:
+                return i
+            acc += w
+        return -1
+
+    def mouseMoveEvent(self, e):
+        i = self._at(e.position().x())
+        if i != self._hover:
+            self._hover = i
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = -1
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        i = self._at(e.position().x())
+        if i >= 0 and i != self.index:
+            self.index = i
+            self.update()
+            self.changed.emit(i)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 7)
+        p.fillPath(path, P.panel)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(P.line, 1))
+        p.drawPath(path)
+        p.setFont(self._f)
+        x = 1.0
+        for i, (t, w) in enumerate(zip(self.labels, self._w)):
+            seg = QRectF(x, 1, w, r.height() - 1)
+            on = i == self.index
+            if on:
+                p.fillRect(seg.adjusted(3, 3, -3, -3), P.panel_hi)
+                p.fillRect(QRectF(seg.center().x() - 10, seg.bottom() - 5, 20, 2), P.accent)
+            p.setPen(P.text if on or i == self._hover else P.muted)
+            p.drawText(seg, Qt.AlignCenter, t)
+            x += w
