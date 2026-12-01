@@ -3,10 +3,12 @@ import math
 import random
 import time
 from collections import deque
+from collections.abc import Callable
 
-from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
-                            QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
+                            Signal)
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPainterPath,
+                           QPen)
 from PySide6.QtWidgets import QAbstractButton, QBoxLayout, QHBoxLayout, QLabel, QMenu, QToolTip, QVBoxLayout, QWidget
 
 from i18n import lang
@@ -92,25 +94,105 @@ def _visible(w: QWidget) -> bool:
     return w.isVisible() and win.isVisible() and not win.isMinimized()
 
 
+class Ticker(QObject):
+    """Один точный таймер на всё окно с частотой экрана. Раньше у каждой анимации был свой таймер на 30–40 мс
+    (а у Qt-анимаций — 60 к/с при экране на 100 Гц): кадры приходили вразнобой, и движение дёргалось."""
+    IDLE_MS = 250  # окно свёрнуто или в трее — кадры не нужны
+
+    def __init__(self):
+        super().__init__(QGuiApplication.instance())
+        self._subs: dict[object, Callable[[], bool]] = {}
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._frame)
+        scr = QGuiApplication.primaryScreen()
+        self.hz = min(max(scr.refreshRate() if scr else 60.0, 30.0), 144.0)
+        self.frame_ms = max(6, round(1000 / self.hz))
+        self.n = 0  # номер кадра — медленные анимации рисуются на каждом k-м, но в такт с остальными
+
+    def due(self, fps: float) -> bool:
+        """Пора ли рисовать анимации, которой хватает fps кадров: целый делитель частоты экрана — без рывков."""
+        return self.n % max(1, round(self.hz / fps)) == 0
+
+    def add(self, key: object, fn: Callable[[], bool]) -> None:
+        """fn вызывается каждый кадр; вернула False — отписывается."""
+        self._subs[key] = fn
+        if not self._timer.isActive():
+            self._timer.start(self.frame_ms)
+
+    def remove(self, key: object) -> None:
+        self._subs.pop(key, None)
+
+    def _frame(self) -> None:
+        exposed = any(w.isExposed() for w in QGuiApplication.topLevelWindows())
+        want = self.frame_ms if exposed else self.IDLE_MS
+        if self._timer.interval() != want:
+            self._timer.setInterval(want)
+        if not exposed:
+            return
+        self.n += 1
+        for key, fn in list(self._subs.items()):
+            try:
+                keep = fn()
+            except RuntimeError:  # виджет уже удалён: интерфейс пересобирается при смене языка и темы
+                keep = False
+            if not keep:
+                self._subs.pop(key, None)
+        if not self._subs:
+            self._timer.stop()
+
+
+_ticker: Ticker | None = None
+
+
+def ticker() -> Ticker:
+    global _ticker
+    if _ticker is None:
+        _ticker = Ticker()
+    return _ticker
+
+
+class Tween:
+    """Плавный переход числа по общему тикеру — замена QVariantAnimation, чьи 60 к/с не совпадают с экраном."""
+
+    def __init__(self, ms: int, curve: QEasingCurve.Type, on_value: Callable[[float], None]):
+        self.ms = ms
+        self.curve = QEasingCurve(curve)
+        self.value = 0.0
+        self._a = self._b = 0.0
+        self._cb = on_value
+        self._clock = QElapsedTimer()
+
+    def to(self, target: float) -> None:
+        self._a, self._b = self.value, target
+        self._clock.start()
+        ticker().add(self, self._frame)
+
+    def set(self, v: float) -> None:
+        ticker().remove(self)
+        self.value = self._a = self._b = v
+        self._cb(v)
+
+    def _frame(self) -> bool:
+        t = min(1.0, self._clock.nsecsElapsed() / 1e6 / self.ms)
+        self.value = self._a + (self._b - self._a) * self.curve.valueForProgress(t)
+        self._cb(self.value)
+        return t < 1.0
+
+
 class HoverMixin:
     """Плавное значение 0..1 при наведении — для подсветки рамок."""
 
-    def _init_hover(self, ms: int = 220) -> None:
+    def _init_hover(self, ms: int = 220, curve: QEasingCurve.Type = QEasingCurve.OutCubic) -> None:
         self._hover = 0.0
-        self._hanim = QVariantAnimation(self)
-        self._hanim.setDuration(ms)
-        self._hanim.setEasingCurve(QEasingCurve.OutCubic)
-        self._hanim.valueChanged.connect(self._on_hover)
+        self._htween = Tween(ms, curve, self._on_hover)
 
-    def _on_hover(self, v) -> None:
-        self._hover = float(v)
+    def _on_hover(self, v: float) -> None:
+        self._hover = v
         self.update()
 
     def _hover_to(self, to: float) -> None:
-        self._hanim.stop()
-        self._hanim.setStartValue(self._hover)
-        self._hanim.setEndValue(to)
-        self._hanim.start()
+        self._htween.to(to)
 
     def enterEvent(self, e):
         self._hover_to(1.0)
@@ -269,17 +351,29 @@ def _power_icon(p: QPainter, c: QPointF, r: float, color: QColor) -> None:
 
 
 class GlitchButton(HoverMixin, QAbstractButton):
-    """Большая кнопка: при наведении заливка проезжает слева направо, содержимое инвертируется."""
+    """Большая кнопка: при наведении заливка с мягким краем проезжает слева направо и инвертирует содержимое;
+    по рамке бегает блик, клик расходится волной, смена цвета (вкл/выкл) перетекает плавно."""
+    FEATHER = 30.0   # ширина мягкого края заливки, px
+    RUN_S = 4.2      # круг блика по рамке, с
+    RIPPLE_MS = 620
 
     def __init__(self, text: str = ""):
         super().__init__()
-        self._init_hover(300)
+        self._init_hover(400, QEasingCurve.InOutSine)
         self.setText(text)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(52)
+        # углы закрашиваем фоном сами — Qt не перерисовывает под кнопкой страницу на каждом кадре блика
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.danger = False
+        self._dang = Tween(360, QEasingCurve.InOutSine, lambda v: self.update())
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._ripples: list[tuple[QPointF, int]] = []
         self._jit = 0
+        self._dx = 0.0
         self._jit_timer = QTimer(self, interval=30, timeout=self._jit_step)
+        ticker().add(self, self._frame)
 
     def sizeHint(self) -> QSize:
         # без этого при выравнивании по центру layout отдаёт кнопке нулевую ширину
@@ -289,20 +383,30 @@ class GlitchButton(HoverMixin, QAbstractButton):
         return QSize(280, 52)
 
     def set_danger(self, on: bool) -> None:
-        if on != self.danger:
-            self.danger = on
+        if on == self.danger:
+            return
+        self.danger = on
+        if self.isVisible():
+            self._dang.to(1.0 if on else 0.0)
+        else:  # первый снимок при открытии окна — без перетекания
+            self._dang.set(1.0 if on else 0.0)
+
+    def _frame(self) -> bool:
+        if ticker().due(50) and _visible(self):
             self.update()
+        return True
 
     def mousePressEvent(self, e):
+        self._ripples.append((QPointF(e.position()), self._clock.elapsed()))
         self._jit = 7
         self._jit_timer.start()
         super().mousePressEvent(e)
 
     def _jit_step(self) -> None:
         self._jit -= 1
+        self._dx = random.uniform(-5, 5) if self._jit > 0 else 0.0
         if self._jit <= 0:
             self._jit_timer.stop()
-        self.update()
 
     def _content(self, p: QPainter, r: QRectF, color: QColor, dx: float) -> None:
         sp = 4.5
@@ -314,34 +418,72 @@ class GlitchButton(HoverMixin, QAbstractButton):
         p.setPen(color)
         p.drawText(QRectF(x0 + 30, r.top(), tw + sp + 4, r.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
 
+    def _runner(self, p: QPainter, path: QPainterPath, acc: QColor, now: float) -> None:
+        """Короткий светящийся отрезок обегает рамку: пунктир из одного штриха со сдвигом по времени."""
+        k = 1.0 - self._hover
+        if k <= 0.01:
+            return
+        length = path.length()
+        seg = 70.0
+        phase = (now / self.RUN_S) % 1.0
+        for width, a in ((4.0, 45), (1.6, 230)):
+            pen = QPen(alpha(acc, int(a * k)), width, Qt.CustomDashLine, Qt.RoundCap)
+            pen.setDashPattern([seg / width, (length - seg) / width])
+            pen.setDashOffset(-phase * length / width)
+            p.setPen(pen)
+            p.drawPath(path)
+
+    def _ripple(self, p: QPainter, r: QRectF, ink: QColor, acc: QColor) -> None:
+        now = self._clock.elapsed()
+        self._ripples = [(c, t0) for c, t0 in self._ripples if now - t0 < self.RIPPLE_MS]
+        col = ink if self._hover > 0.5 else acc
+        p.setBrush(Qt.NoBrush)
+        for c, t0 in self._ripples:
+            t = (now - t0) / self.RIPPLE_MS
+            e = 1 - (1 - t) ** 3
+            rad = 8 + e * r.width() * 0.55
+            p.setPen(QPen(alpha(col, int(170 * (1 - t) ** 2)), 2.0 * (1 - t) + 0.6))
+            p.drawEllipse(c, rad, rad * 0.62)
+
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        acc = P.red if self.danger else P.accent
-        ink = QColor("#ffffff") if self.danger else P.ink
+        d = self._dang.value
+        acc = mix(P.accent, P.red, d)
+        ink = mix(P.ink, QColor("#ffffff"), d)
+        p.fillRect(self.rect(), P.bg)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = chamfer(r, 13)
         p.fillPath(path, P.panel)
-        w = r.width() * self._hover
+        # передний край заливки: от сплошного цвета к прозрачному на FEATHER px — движение читается плавным
+        F = self.FEATHER
+        edge = r.left() + (r.width() + F) * self._hover
+        cut = edge - F / 2  # где содержимое переключается на инвертированный цвет
         p.save()
         p.setClipPath(path)
-        p.fillRect(QRectF(r.left(), r.top(), w, r.height()), acc)
+        if self._hover > 0.001:
+            g = QLinearGradient(edge - F, 0, edge, 0)
+            g.setColorAt(0, acc)
+            g.setColorAt(1, alpha(acc, 0))
+            p.fillRect(QRectF(r.left(), r.top(), edge - r.left(), r.height()), g)
+        self._ripple(p, r, ink, acc)
         p.restore()
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(acc, 1))
         p.drawPath(path)
+        self._runner(p, path, acc, self._clock.elapsed() / 1000)
         p.setPen(QPen(alpha(acc, 120), 2))
         p.drawLine(QPointF(r.right() - 18, r.top() + 4), QPointF(r.right() - 4, r.top() + 4))
         p.drawLine(QPointF(r.left() + 4, r.bottom() - 4), QPointF(r.left() + 18, r.bottom() - 4))
-        dx = random.uniform(-5, 5) if self._jit > 0 else 0.0
         p.save()
-        p.setClipRect(QRectF(r.left() + w, r.top(), r.width() - w + 1, r.height()))
-        self._content(p, r, acc, dx)
+        p.setClipRect(QRectF(cut, r.top(), r.right() - cut + 1, r.height()))
+        self._content(p, r, acc, self._dx)
         p.restore()
-        p.save()
-        p.setClipRect(QRectF(r.left(), r.top(), w, r.height()))
-        self._content(p, r, ink, dx)
-        p.restore()
+        if cut > r.left():
+            p.save()
+            p.setClipRect(QRectF(r.left(), r.top(), cut - r.left(), r.height()))
+            self._content(p, r, ink, self._dx)
+            p.restore()
 
 
 class SmallButton(HoverMixin, QAbstractButton):
@@ -463,7 +605,8 @@ def _smooth(path: QPainterPath, pts: list[QPointF]) -> None:
 
 
 class TrafficPanel(HoverMixin, QWidget):
-    """Скорость по TUN слева, справа график, который плавно едет между замерами."""
+    """Скорость по TUN слева, справа график, который плавно едет между замерами. Точки ставятся по времени
+    замера, а не по номеру: замер, пришедший на 100 мс позже, больше не останавливает и не дёргает ленту."""
 
     def __init__(self, label: str, peak_word: str, n: int = 61, height: int = 112):
         super().__init__()
@@ -473,30 +616,32 @@ class TrafficPanel(HoverMixin, QWidget):
         self.setFixedHeight(height)
         self.rx: deque = deque(maxlen=n)
         self.tx: deque = deque(maxlen=n)
+        self.ts: deque = deque(maxlen=n)  # time.monotonic() каждого замера
+        self.setAttribute(Qt.WA_OpaquePaintEvent)  # см. GlitchButton: фон под углами рисуем сами
         self.rx_text = self.tx_text = "—"
         self.sub = ""
         self._mx = 8192.0
-        self._clock = QElapsedTimer()
-        self._clock.start()
-        self._t_push = 0
-        self._wall_push = time.time()
-        self._timer = QTimer(self, interval=33, timeout=lambda: _visible(self) and self.update())
-        self._timer.start()
+        self._last_paint = time.monotonic()
+        ticker().add(self, self._frame)
+
+    def _frame(self) -> bool:
+        if ticker().due(30) and _visible(self):
+            self.update()
+        return True
 
     def push(self, rx: float, tx: float, sub: str) -> None:
         self.rx.append(rx)
         self.tx.append(tx)
+        self.ts.append(time.monotonic())
         self.rx_text, self.tx_text, self.sub = rate_text(rx), rate_text(tx), sub
-        self._t_push = self._clock.elapsed()
-        self._wall_push = time.time()
 
-    def _time_axis(self, p: QPainter, area: QRectF, frac: float) -> None:
+    def _time_axis(self, p: QPainter, area: QRectF) -> None:
         """Подписи времени под графиком: едут вместе с ним, шаг под длину окна (минута — 15 с, 5 минут — минута)."""
         window = self.N - 2
         step = area.width() / window
         every = 15 if window <= 90 else 60 if window <= 600 else 300
         fmt = "%H:%M:%S" if every < 60 else "%H:%M"
-        now = self._wall_push + frac  # тот же сдвиг, что у точек графика
+        now = time.time()  # тот же темп, что у точек графика (они по monotonic)
         f = font("mono", 6.8, QFont.Normal, 0.6)
         fm = QFontMetricsF(f)
         p.setFont(f)
@@ -512,17 +657,17 @@ class TrafficPanel(HoverMixin, QWidget):
                 p.drawText(QRectF(x - w / 2 - 2, area.bottom() + 3, w + 4, 13), Qt.AlignCenter, label)
             t += every
 
-    def _points(self, vals, area: QRectF, frac: float) -> list[QPointF]:
-        step = area.width() / (self.N - 2)
-        n = len(vals)
-        pts = [QPointF(area.right() - (n - 1 - i + frac) * step, area.bottom() - min(1.0, v / self._mx) * area.height())
-               for i, v in enumerate(vals)]
+    def _points(self, vals, area: QRectF, now: float) -> list[QPointF]:
+        step = area.width() / (self.N - 2)  # px на секунду
+        pts = [QPointF(area.right() - (now - t) * step, area.bottom() - min(1.0, v / self._mx) * area.height())
+               for t, v in zip(self.ts, vals)]
         pts.append(QPointF(area.right(), pts[-1].y()))
         return pts
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), P.bg)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = chamfer(r, 10)
         p.fillPath(path, mix(P.panel, P.panel_hi, self._hover))
@@ -549,15 +694,16 @@ class TrafficPanel(HoverMixin, QWidget):
         for i in range(4):
             y = area.top() + area.height() * i / 3
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
-        frac = min(1.0, (self._clock.elapsed() - self._t_push) / 1000)
-        self._time_axis(p, area, frac)
+        self._time_axis(p, area)
+        now = time.monotonic()
+        dt, self._last_paint = min(0.25, now - self._last_paint), now
 
         if self.rx:
             target = max(max(self.rx), max(self.tx), 8192.0) * 1.25
-            self._mx += (target - self._mx) * 0.08
+            self._mx += (target - self._mx) * (1 - math.exp(-dt * 2.5))  # масштаб по высоте едет плавно
             p.save()
             p.setClipRect(area.adjusted(0, -4, 0, 1))
-            rx_pts = self._points(self.rx, area, frac)
+            rx_pts = self._points(self.rx, area, now)
             line = QPainterPath()
             _smooth(line, rx_pts)
             fill = QPainterPath(line)
@@ -572,15 +718,16 @@ class TrafficPanel(HoverMixin, QWidget):
             p.setPen(QPen(alpha(P.text, 210), 1.5))
             p.drawPath(line)
             tx_line = QPainterPath()
-            tx_pts = self._points(self.tx, area, frac)
+            tx_pts = self._points(self.tx, area, now)
             _smooth(tx_line, tx_pts)
             p.setPen(QPen(alpha(P.red_soft, 200), 1.3))
             p.drawPath(tx_line)
             p.restore()
             p.setPen(Qt.NoPen)
+            beat = 0.5 + 0.5 * math.sin(now * 3.6)  # концы линий дышат, как индикатор LIVE
             for pt, col in ((rx_pts[-1], P.text), (tx_pts[-1], P.red_soft)):
-                p.setBrush(alpha(col, 50))
-                p.drawEllipse(pt, 5, 5)
+                p.setBrush(alpha(col, int(30 + 45 * beat)))
+                p.drawEllipse(pt, 4.5 + 2.5 * beat, 4.5 + 2.5 * beat)
                 p.setBrush(col)
                 p.drawEllipse(pt, 2.2, 2.2)
             p.setFont(font("mono", 6.8, QFont.Normal, 1))
@@ -607,8 +754,7 @@ class Chips(QWidget):
         self.setMouseTracking(True)
         self._clock = QElapsedTimer()
         self._clock.start()
-        self._timer = QTimer(self, interval=40, timeout=self._pulse)
-        self._timer.start()
+        ticker().add(self, self._pulse)
 
     def set_items(self, items: list[tuple[str, str, bool]]) -> None:
         if items != self.items:
@@ -633,9 +779,10 @@ class Chips(QWidget):
     def resizeEvent(self, e):
         self._relayout()
 
-    def _pulse(self) -> None:
-        if _visible(self) and any(run for _, _, run in self.items):
+    def _pulse(self) -> bool:
+        if ticker().due(25) and _visible(self) and any(run for _, _, run in self.items):
             self.update()
+        return True
 
     def _index_at(self, pos: QPointF) -> int:
         return next((i for i, r in enumerate(self._rects) if r.contains(pos)), -1)
@@ -697,8 +844,12 @@ class LiveDot(QWidget):
         self.color = QColor(P.accent)
         self._clock = QElapsedTimer()
         self._clock.start()
-        self._timer = QTimer(self, interval=33, timeout=lambda: _visible(self) and self.update())
-        self._timer.start()
+        ticker().add(self, self._frame)
+
+    def _frame(self) -> bool:
+        if ticker().due(30) and _visible(self):
+            self.update()
+        return True
 
     def set_color(self, c: QColor) -> None:
         self.color = QColor(c)
@@ -785,10 +936,7 @@ class Switch(QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(22)
         self._pos = 0.0
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._anim.valueChanged.connect(self._set_pos)
+        self._anim = Tween(240, QEasingCurve.OutCubic, self._set_pos)
         self.toggled.connect(self._go)
         if not text:
             self.setFixedWidth(38)
@@ -797,18 +945,14 @@ class Switch(QAbstractButton):
         self.blockSignals(True)
         self.setChecked(on)
         self.blockSignals(False)
-        self._pos = 1.0 if on else 0.0
-        self.update()
+        self._anim.set(1.0 if on else 0.0)
 
-    def _set_pos(self, v) -> None:
-        self._pos = float(v)
+    def _set_pos(self, v: float) -> None:
+        self._pos = v
         self.update()
 
     def _go(self, on: bool) -> None:
-        self._anim.stop()
-        self._anim.setStartValue(self._pos)
-        self._anim.setEndValue(1.0 if on else 0.0)
-        self._anim.start()
+        self._anim.to(1.0 if on else 0.0)
 
     def sizeHint(self) -> QSize:
         if not self.text():

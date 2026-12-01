@@ -7,12 +7,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSizeF, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSizeF, Qt
 from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
 from guard import State
-from widgets import font, mix
+from widgets import font, mix, ticker
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets"
 LAYERS = ("eye_l", "eye_r", "mouth", "glow_eyes", "glow_mouth")
@@ -123,8 +123,8 @@ class MonsterView(QWidget):
         self._gaze = QPointF()
         self._dust = [[random.random(), random.random(), random.uniform(0.01, 0.035), random.uniform(0, 6.3),
                        random.uniform(0.5, 1.5)] for _ in range(46)]
-        self._timer = QTimer(self, interval=33, timeout=self._tick)
-        self._timer.start()
+        self._fps = 50.0  # на огромной площади (полный экран) — реже: кадр дорогой
+        ticker().add(self, self._tick)
 
     # --- управление ---
 
@@ -144,7 +144,8 @@ class MonsterView(QWidget):
         mw, mh = self._meta["size"]
         # не растягиваем выше исходника: в полном экране мыльно и дорого по кадру
         s = min(self.width() * 0.70 / mw, self.height() * 0.80 / mh, 1.0)
-        self._timer.setInterval(25 if self.width() * self.height() < 500_000 else 40)
+        area = self.width() * self.height()
+        self._fps = 50.0 if area < 500_000 else 33.0 if area < 1_300_000 else 25.0
         self._s = s
         self._fsize = QSizeF(mw * s, mh * s)
         self._origin = QPointF((self.width() - mw * s) / 2, (self.height() - mh * s) / 2 + self.height() * 0.02)
@@ -167,10 +168,12 @@ class MonsterView(QWidget):
 
     # --- анимация ---
 
-    def _tick(self) -> None:
+    def _tick(self) -> bool:
         win = self.window()
-        if not win.isVisible() or win.isMinimized():
-            return
+        if not self.isVisible() or not win.isVisible() or win.isMinimized():
+            return True
+        if not ticker().due(self._fps):
+            return True
         now = self._now()
         dt = min(0.1, now - self._last)
         self._last = now
@@ -197,6 +200,7 @@ class MonsterView(QWidget):
             if d[1] < -0.02:
                 d[0], d[1] = random.random(), 1.02
         self.update()
+        return True
 
     def _openness(self, now: float) -> float:
         f = 1.0
@@ -260,31 +264,33 @@ class MonsterView(QWidget):
             p.drawEllipse(QPointF(x * W, y * H), r * 0.6, r * 0.6)
 
         face = self._face(now)
+        # случайные эффекты (дрожь, глитч, зерно) меняются ~30 раз в секунду, как задумано, а не каждый кадр
+        rnd = random.Random(int(now * 30))
         o = QPointF(self._origin)
         if self.look.shake:
-            o += QPointF(random.uniform(-1, 1), random.uniform(-1, 1)) * self.look.shake
+            o += QPointF(rnd.uniform(-1, 1), rnd.uniform(-1, 1)) * self.look.shake
         if now < self._glitch_until:
-            amp = random.uniform(3, 8)
+            amp = rnd.uniform(3, 8)
             p.setCompositionMode(QPainter.CompositionMode_Plus)
             p.setOpacity(0.55)
             p.drawImage(o + QPointF(-amp, 0), tint(face, QColor(255, 20, 50)))
             p.setOpacity(0.45)
-            p.drawImage(o + QPointF(amp, random.uniform(-1.5, 1.5)), tint(face, QColor(20, 220, 255)))
+            p.drawImage(o + QPointF(amp, rnd.uniform(-1.5, 1.5)), tint(face, QColor(20, 220, 255)))
             p.setOpacity(1.0)
             p.setCompositionMode(QPainter.CompositionMode_SourceOver)
             dpr = face.devicePixelRatio()
             fw, fh = self._fsize.width(), self._fsize.height()
             y = 0.0
             while y < fh:
-                bh = random.uniform(3, 24)
-                dx = random.uniform(-20, 20) if random.random() < 0.3 else 0.0
+                bh = rnd.uniform(3, 24)
+                dx = rnd.uniform(-20, 20) if rnd.random() < 0.3 else 0.0
                 p.drawImage(QRectF(o.x() + dx, o.y() + y, fw, bh), face, QRectF(0, y * dpr, face.width(), bh * dpr))
                 y += bh
         else:
             p.drawImage(o, face)
 
         p.setOpacity(0.10)
-        p.drawTiledPixmap(QRectF(self.rect()), self._grain, QPointF(random.randint(0, 255), random.randint(0, 255)))
+        p.drawTiledPixmap(QRectF(self.rect()), self._grain, QPointF(rnd.randint(0, 255), rnd.randint(0, 255)))
         p.setOpacity(1.0)
         p.drawTiledPixmap(QRectF(self.rect()), self._scan)
         vg = QRadialGradient(QPointF(W / 2, H / 2), max(W, H) * 0.62)

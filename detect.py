@@ -182,20 +182,118 @@ def _route_source_ip() -> str | None:
         s.close()
 
 
+# Адаптеры и счётчики байт — напрямую через iphlpapi. psutil делает то же самое, но держит GIL все ~20 мс
+# вызова, и раз в секунду окно замирало на пару кадров; ctypes на время вызова GIL отпускает.
+_iphlp = ctypes.WinDLL("iphlpapi")
+GAA_FLAGS = 0x2 | 0x4 | 0x8  # без anycast, multicast и DNS-серверов
+ERROR_BUFFER_OVERFLOW = 111
+IF_OPER_UP = 1
+
+
+class _SOCKET_ADDRESS(ctypes.Structure):
+    _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+
+class _UNICAST(ctypes.Structure):
+    pass
+
+
+_UNICAST._fields_ = [("Length", ctypes.c_ulong), ("Flags", ctypes.c_ulong), ("Next", ctypes.POINTER(_UNICAST)),
+                     ("Address", _SOCKET_ADDRESS)]
+
+
+class _ADAPTER(ctypes.Structure):  # IP_ADAPTER_ADDRESSES_LH до OperStatus — дальше не нужно
+    pass
+
+
+_ADAPTER._fields_ = [
+    ("Length", ctypes.c_ulong), ("IfIndex", ctypes.c_ulong), ("Next", ctypes.POINTER(_ADAPTER)),
+    ("AdapterName", ctypes.c_char_p), ("FirstUnicastAddress", ctypes.POINTER(_UNICAST)),
+    ("FirstAnycastAddress", ctypes.c_void_p), ("FirstMulticastAddress", ctypes.c_void_p),
+    ("FirstDnsServerAddress", ctypes.c_void_p), ("DnsSuffix", ctypes.c_wchar_p), ("Description", ctypes.c_wchar_p),
+    ("FriendlyName", ctypes.c_wchar_p), ("PhysicalAddress", ctypes.c_ubyte * 8),
+    ("PhysicalAddressLength", ctypes.c_ulong), ("Flags", ctypes.c_ulong), ("Mtu", ctypes.c_ulong),
+    ("IfType", ctypes.c_ulong), ("OperStatus", ctypes.c_int)]
+
+
+class _MIB_IF_ROW2(ctypes.Structure):
+    _fields_ = [
+        ("InterfaceLuid", ctypes.c_uint64), ("InterfaceIndex", ctypes.c_ulong), ("InterfaceGuid", ctypes.c_ubyte * 16),
+        ("Alias", ctypes.c_wchar * 257), ("Description", ctypes.c_wchar * 257),
+        ("PhysicalAddressLength", ctypes.c_ulong), ("PhysicalAddress", ctypes.c_ubyte * 32),
+        ("PermanentPhysicalAddress", ctypes.c_ubyte * 32), ("Mtu", ctypes.c_ulong), ("Type", ctypes.c_ulong),
+        ("TunnelType", ctypes.c_int), ("MediaType", ctypes.c_int), ("PhysicalMediumType", ctypes.c_int),
+        ("AccessType", ctypes.c_int), ("DirectionType", ctypes.c_int), ("InterfaceAndOperStatusFlags", ctypes.c_ubyte),
+        ("OperStatus", ctypes.c_int), ("AdminStatus", ctypes.c_int), ("MediaConnectState", ctypes.c_int),
+        ("NetworkGuid", ctypes.c_ubyte * 16), ("ConnectionType", ctypes.c_int),
+        ("TransmitLinkSpeed", ctypes.c_uint64), ("ReceiveLinkSpeed", ctypes.c_uint64),
+        ("InOctets", ctypes.c_uint64), ("InUcastPkts", ctypes.c_uint64), ("InNUcastPkts", ctypes.c_uint64),
+        ("InDiscards", ctypes.c_uint64), ("InErrors", ctypes.c_uint64), ("InUnknownProtos", ctypes.c_uint64),
+        ("InUcastOctets", ctypes.c_uint64), ("InMulticastOctets", ctypes.c_uint64),
+        ("InBroadcastOctets", ctypes.c_uint64), ("OutOctets", ctypes.c_uint64), ("OutUcastPkts", ctypes.c_uint64),
+        ("OutNUcastPkts", ctypes.c_uint64), ("OutDiscards", ctypes.c_uint64), ("OutErrors", ctypes.c_uint64),
+        ("OutUcastOctets", ctypes.c_uint64), ("OutMulticastOctets", ctypes.c_uint64),
+        ("OutBroadcastOctets", ctypes.c_uint64), ("OutQLen", ctypes.c_uint64)]
+
+
+_iphlp.GetAdaptersAddresses.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_ulong)]
+_iphlp.GetAdaptersAddresses.restype = ctypes.c_ulong
+_iphlp.GetIfEntry2.argtypes = [ctypes.POINTER(_MIB_IF_ROW2)]
+_iphlp.GetIfEntry2.restype = ctypes.c_ulong
+_gaa_buf = ctypes.create_string_buffer(32 * 1024)
+
+
+def _sockaddr_ip(sa: _SOCKET_ADDRESS) -> str | None:
+    if not sa.lpSockaddr:
+        return None
+    raw = ctypes.string_at(sa.lpSockaddr, sa.iSockaddrLength)
+    family = int.from_bytes(raw[:2], "little")
+    if family == socket.AF_INET:
+        return socket.inet_ntop(socket.AF_INET, raw[4:8])
+    if family == socket.AF_INET6:
+        return socket.inet_ntop(socket.AF_INET6, raw[8:24])
+    return None
+
+
+def _adapters() -> list[tuple[str, int, bool, list[str]]]:
+    """(имя, индекс, поднят ли, адреса) — в том же порядке и с теми же именами, что psutil.net_if_addrs."""
+    global _gaa_buf
+    size = ctypes.c_ulong(len(_gaa_buf))
+    rc = ERROR_BUFFER_OVERFLOW
+    for _ in range(3):
+        rc = _iphlp.GetAdaptersAddresses(socket.AF_UNSPEC, GAA_FLAGS, None, _gaa_buf, ctypes.byref(size))
+        if rc != ERROR_BUFFER_OVERFLOW:
+            break
+        _gaa_buf = ctypes.create_string_buffer(size.value + 4096)
+        size = ctypes.c_ulong(len(_gaa_buf))
+    if rc != 0:
+        return []
+    out = []
+    node = ctypes.cast(_gaa_buf, ctypes.POINTER(_ADAPTER))
+    while node:
+        a = node.contents
+        ips, u = [], a.FirstUnicastAddress
+        while u:
+            ip = _sockaddr_ip(u.contents.Address)
+            if ip:
+                ips.append(ip)
+            u = u.contents.Next
+        out.append((a.FriendlyName or "", int(a.IfIndex), a.OperStatus == IF_OPER_UP, ips))
+        node = a.Next
+    return out
+
+
 def net_status() -> NetStatus:
     st = NetStatus(route_src=_route_source_ip())
-    addrs = psutil.net_if_addrs()
-    stats = psutil.net_if_stats()
-    for name, lst in addrs.items():
+    for name, index, up, ips in _adapters():
         if any(h in name.lower() for h in TUN_HINTS):
-            ips = [a.address.split("%")[0] for a in lst if a.family in (socket.AF_INET, socket.AF_INET6)]
             ips = [ip for ip in ips if not ip.lower().startswith("fe80")]
             if not ips:
                 continue
-            st.tun_name, st.tun_ips = name, ips
-            st.tun_up = bool(stats.get(name) and stats[name].isup)
-            io = psutil.net_io_counters(pernic=True).get(name)
-            if io:
-                st.rx, st.tx = io.bytes_recv, io.bytes_sent
+            st.tun_name, st.tun_ips, st.tun_up = name, ips, up
+            row = _MIB_IF_ROW2(InterfaceIndex=index)
+            if _iphlp.GetIfEntry2(ctypes.byref(row)) == 0:
+                st.rx, st.tx = row.InOctets, row.OutOctets
             break
     return st
