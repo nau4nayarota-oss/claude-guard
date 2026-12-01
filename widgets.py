@@ -1079,6 +1079,7 @@ class SettingRow(HoverMixin, QWidget):
     """Строка настройки: текст слева, управление справа. В узком окне управление уходит под текст,
     чтобы длинное значение или кнопки не распирали страницу шире окна."""
     TEXT_MIN = 220  # уже этого тексту тесно — складываем строку
+    HYSTERESIS = 12  # px: значение в строке меняется каждую секунду («↓ 2.8 КБ/с» → «↓ 12.4 КБ/с»)
 
     def __init__(self, title: str, hint: str = "", *controls: QWidget, vertical: bool = False):
         super().__init__()
@@ -1123,8 +1124,13 @@ class SettingRow(HoverMixin, QWidget):
     def resizeEvent(self, e):
         if not self._fixed and self._box is not None:
             m = self._outer.contentsMargins()
-            need = self._box.sizeHint().width() + self.TEXT_MIN + self._outer.spacing() + m.left() + m.right()
-            self._set_stacked(self.width() < need)
+            # отступ берём постоянный, а раскладываем обратно с запасом: иначе на границе строка складывалась,
+            # от этого менялись отступ и высота, снова приходил resize — и так без конца, страница дёргалась
+            need = self._box.sizeHint().width() + self.TEXT_MIN + 14 + m.left() + m.right()
+            if self._stacked:
+                self._set_stacked(self.width() < need + self.HYSTERESIS)
+            else:
+                self._set_stacked(self.width() < need)
         super().resizeEvent(e)
 
     def paintEvent(self, e):

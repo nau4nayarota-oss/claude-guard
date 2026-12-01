@@ -15,7 +15,7 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.3.7"
+__version__ = "1.3.8"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
