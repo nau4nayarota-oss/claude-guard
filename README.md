@@ -65,7 +65,7 @@ flowchart LR
 - 📜 **Журнал** с фильтрами: VPN / WFP / EXE / ошибки — видно, падал ли VPN на самом деле
 - 🧾 **Версии Claude** и время последнего обновления
 - 🔔 Уведомления в трее, автозапуск через планировщик (без UAC), сворачивание в трей
-- ⬆️ **Проверка обновлений** через GitHub Releases: кнопка в настройках, автопроверка при запуске и раз в 6 часов, «что нового» прямо в окне и пуш в трее, если вышла новая версия
+- ⬆️ **Автообновление** через GitHub Releases: автопроверка при запуске и раз в 6 часов, пуш в трее и «что нового» прямо в окне. Кнопка **«Обновить»** скачивает exe, сверяет SHA-256 с релизом, подменяет себя и перезапускается — фильтры WFP всё это время на месте
 - 🎨 Темы **чёрная / графит / светлая**, языки **RU / EN**, полноэкранный режим (F11)
 
 ## 🖼 Скриншоты
@@ -177,7 +177,7 @@ assets/      — слои монстра, иконка
 - Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN client (Happ, xray, sing-box, …)
 - Integrity check every 5 s restores filters removed by anyone else
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
-- Update checker via GitHub Releases: on start and every 6 hours, release notes in the app and a tray notification when a new version is out
+- Self-update via GitHub Releases: checks on start and every 6 hours, tray notification and release notes in the app; **Update** downloads the exe, verifies its SHA-256 against the release, swaps itself and restarts — WFP filters stay in place throughout
 - Black / graphite / light themes, RU / EN, full-screen mode
 
 **Install**: grab `ClaudeGuard.exe` from [Releases](https://github.com/nau4nayarota-oss/claude-guard/releases/latest), run it (admin rights required), press **Enable protection**.

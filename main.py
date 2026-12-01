@@ -24,6 +24,14 @@ def main() -> int:
         _relaunch_as_admin()
         return 0
 
+    if "--after-update" in sys.argv:
+        # после самообновления старая копия ещё закрывается и держит мьютекс — ждём её выхода
+        import psutil
+        try:
+            psutil.Process(int(sys.argv[sys.argv.index("--after-update") + 1])).wait(timeout=30)
+        except (IndexError, ValueError, psutil.Error):
+            pass
+
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\ClaudeGuardSingleInstance")
     if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         return 0

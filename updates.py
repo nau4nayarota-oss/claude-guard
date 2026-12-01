@@ -1,9 +1,16 @@
-"""Проверка обновлений через GitHub Releases."""
+"""Обновления через GitHub Releases: проверка, скачивание с проверкой SHA-256, подмена exe и перезапуск."""
+import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
 import guard
 
@@ -20,6 +27,8 @@ class UpdateInfo:
     notes: str = ""        # описание релиза (markdown)
     url: str = RELEASES    # страница релиза
     download: str = ""     # прямая ссылка на exe
+    sha256: str = ""       # отпечаток exe, который GitHub считает сам при загрузке ассета
+    size: int = 0
     published: str = ""
     error: str = ""
 
@@ -41,8 +50,63 @@ def check(current: str = guard.__version__, timeout: float = 10) -> UpdateInfo:
     except (OSError, ValueError) as e:
         return UpdateInfo(ok=False, error=str(e)[:160])
     tag = str(d.get("tag_name") or "")
-    exe = next((a.get("browser_download_url", "") for a in d.get("assets") or []
-                if str(a.get("name", "")).lower().endswith(".exe")), "")
+    asset = next((a for a in d.get("assets") or [] if str(a.get("name", "")).lower().endswith(".exe")), {})
+    digest = str(asset.get("digest") or "")
     return UpdateInfo(ok=True, latest=tag, newer=bool(tag) and _ver(tag) > _ver(current),
-                      notes=str(d.get("body") or ""), url=str(d.get("html_url") or RELEASES), download=exe,
-                      published=str(d.get("published_at") or "")[:10])
+                      notes=str(d.get("body") or ""), url=str(d.get("html_url") or RELEASES),
+                      download=str(asset.get("browser_download_url") or ""),
+                      sha256=digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else "",
+                      size=int(asset.get("size") or 0), published=str(d.get("published_at") or "")[:10])
+
+
+def can_self_update() -> bool:
+    """Подменять себя умеет только собранный exe; из исходников обновляются через git."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def download(info: UpdateInfo, progress: Callable[[int, int], None]) -> Path:
+    """Качает exe рядом с текущим (тот же диск — подмена будет атомарной) и сверяет SHA-256 из релиза."""
+    if not info.sha256:
+        raise ValueError("в релизе нет SHA-256 для exe — ставить непроверенный файл не буду")
+    cur = Path(sys.executable)
+    tmp = cur.with_name(cur.stem + ".download")
+    req = urllib.request.Request(info.download, headers={"User-Agent": f"ClaudeGuard/{guard.__version__}"})
+    h = hashlib.sha256()
+    done = 0
+    with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or info.size or 0)
+        while chunk := r.read(256 * 1024):
+            f.write(chunk)
+            h.update(chunk)
+            done += len(chunk)
+            progress(done, total)
+    if h.hexdigest() != info.sha256:
+        tmp.unlink(missing_ok=True)
+        raise ValueError("SHA-256 скачанного файла не совпал с релизом — файл повреждён или подменён")
+    return tmp
+
+
+def install_and_restart(new_exe: Path) -> None:
+    """Windows не даёт перезаписать запущенный exe, но даёт переименовать: старый уходит в .old-*, новый — на его место."""
+    cur = Path(sys.executable)
+    old = cur.with_name(f"{cur.stem}.old-{int(time.time())}.exe")
+    os.replace(cur, old)
+    try:
+        os.replace(new_exe, cur)
+    except OSError:
+        os.replace(old, cur)
+        raise
+    # процесс уже с правами админа — дочерний наследует их, UAC не появится
+    subprocess.Popen([str(cur), "--after-update", str(os.getpid())], cwd=str(cur.parent),
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def cleanup_old() -> None:
+    if not can_self_update():
+        return
+    cur = Path(sys.executable)
+    for p in [*cur.parent.glob(f"{cur.stem}.old-*.exe"), cur.with_name(cur.stem + ".download")]:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass  # старый процесс ещё не до конца вышел — уберём при следующем запуске

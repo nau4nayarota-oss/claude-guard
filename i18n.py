@@ -86,7 +86,10 @@ T = {
         "upd_no_releases": "релизов пока нет",
         "r_autocheck": "Проверять автоматически", "r_autocheck_hint": "при запуске и раз в 6 часов, с уведомлением в трее",
         "whats_new": "Что нового в {v}", "download": "СКАЧАТЬ", "open_release": "СТРАНИЦА РЕЛИЗА",
-        "tray_update": "Доступна новая версия {v} — нажми, чтобы скачать", "top_update": "ОБНОВЛЕНИЕ {v}",
+        "tray_update": "Доступна новая версия {v} — нажми, чтобы обновиться", "top_update": "ОБНОВЛЕНИЕ {v}",
+        "update_btn": "ОБНОВИТЬ", "upd_downloading": "скачиваю {d} из {t}",
+        "upd_installing": "SHA-256 совпал, устанавливаю и перезапускаюсь…", "upd_failed": "Обновление не удалось:",
+        "upd_done": "Обновлено до v{v} — защита работала всё время",
         "d": "д",
     },
     "en": {
@@ -171,7 +174,10 @@ T = {
         "upd_no_releases": "no releases yet",
         "r_autocheck": "Check automatically", "r_autocheck_hint": "on start and every 6 hours, with a tray notification",
         "whats_new": "What's new in {v}", "download": "DOWNLOAD", "open_release": "RELEASE PAGE",
-        "tray_update": "New version {v} is available — click to download", "top_update": "UPDATE {v}",
+        "tray_update": "New version {v} is available — click to update", "top_update": "UPDATE {v}",
+        "update_btn": "UPDATE", "upd_downloading": "downloading {d} of {t}",
+        "upd_installing": "SHA-256 ok, installing and restarting…", "upd_failed": "Update failed:",
+        "upd_done": "Updated to v{v} — protection stayed on the whole time",
         "d": "d",
     },
 }

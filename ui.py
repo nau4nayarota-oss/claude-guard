@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
+from pathlib import Path
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, QUrl, Signal,
                             Slot)
@@ -131,6 +133,9 @@ def log_match(e: dict, group) -> bool:
 class UpdateBridge(QObject):
     """Сигнал из потока проверки обновлений в GUI-поток (сеть может думать до 10 с — окно не ждёт)."""
     done = Signal(object)
+    progress = Signal(int, int)
+    ready = Signal(str)
+    failed = Signal(str)
 
 
 class GuardWorker(QObject):
@@ -739,9 +744,12 @@ class SettingsPage(Page):
         self.notes.setMaximumHeight(260)
         self.notes.document().setDefaultStyleSheet(f"a {{ color: {P.red_soft.name()}; }}")
         btns = QHBoxLayout()
+        self.upd_btn = SmallButton(tr("update_btn"), danger=True)
+        self.upd_btn.clicked.connect(win.start_update)
         self.dl_btn, rel_btn = SmallButton(tr("download")), SmallButton(tr("open_release"))
         self.dl_btn.clicked.connect(lambda: win.open_url(win.update_info.download))
         rel_btn.clicked.connect(lambda: win.open_url(win.update_info.url))
+        btns.addWidget(self.upd_btn)
         btns.addWidget(self.dl_btn)
         btns.addWidget(rel_btn)
         btns.addStretch(1)
@@ -788,7 +796,10 @@ class SettingsPage(Page):
             self.v_latest.set_color(P.red_soft if info.newer else None)
             self.notes_title.setText(tr("whats_new", v=info.latest))
             self.notes.setMarkdown(info.notes or "—")
-            self.dl_btn.setVisible(info.newer and bool(info.download))
+            can = info.newer and bool(info.download)
+            # в exe — обновление в один клик; из исходников остаётся ссылка на загрузку
+            self.upd_btn.setVisible(can and updates.can_self_update())
+            self.dl_btn.setVisible(can and not updates.can_self_update())
             show_notes = True
         self.notes_box.setVisible(show_notes)
 
@@ -874,6 +885,10 @@ class MainWindow(QWidget):
         self._tray_url = ""  # куда вести по клику на уведомление об обновлении
         self._upd = UpdateBridge()
         self._upd.done.connect(self._on_update)
+        self._upd.progress.connect(self._on_upd_progress)
+        self._upd.ready.connect(self._on_upd_ready)
+        self._upd.failed.connect(self._on_upd_failed)
+        self.installing = False
 
         self.tray = QSystemTrayIcon(self)
         self.tray_menu = QMenu()
@@ -913,6 +928,11 @@ class MainWindow(QWidget):
         if self.prefs.get("autocheck", True):
             self._upd_timer.start()
             QTimer.singleShot(8000, lambda: self.check_updates(False))
+        QTimer.singleShot(20000, updates.cleanup_old)
+        if "--after-update" in sys.argv:
+            logging.getLogger("guard").info("Обновление установлено: v%s", guard.__version__)
+            QTimer.singleShot(2500, lambda: self.tray.showMessage(APP_TITLE, tr("upd_done", v=guard.__version__),
+                                                                  self.tray.icon(), 6000))
 
         self.tray.show()
         self.setMinimumSize(560, 600)
@@ -1041,8 +1061,47 @@ class MainWindow(QWidget):
         if info.ok and info.newer and self.prefs.get("notified") != info.latest:
             self.prefs["notified"] = info.latest
             save_prefs(self.prefs)
-            self._tray_url = info.download or info.url
+            # в exe клик ведёт к кнопке «Обновить», из исходников — на загрузку
+            self._tray_url = "settings" if updates.can_self_update() else (info.download or info.url)
             self.tray.showMessage(APP_TITLE, tr("tray_update", v=info.latest), self.tray.icon(), 10000)
+
+    def start_update(self) -> None:
+        info = self.update_info
+        if self.installing or not (info and info.newer and info.download):
+            return
+        self.installing = True
+        self.settings.upd_btn.setEnabled(False)
+        self.settings.check_btn.setEnabled(False)
+        logging.getLogger("guard").info("Обновление до %s: скачиваю %s", info.latest, info.download)
+
+        def run():
+            try:
+                path = updates.download(info, lambda d, t: self._upd.progress.emit(d, t))
+                self._upd.ready.emit(str(path))
+            except (OSError, ValueError) as e:
+                self._upd.failed.emit(str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_upd_progress(self, done: int, total: int) -> None:
+        self.settings.v_latest.setText(tr("upd_downloading", d=bytes_text(done), t=bytes_text(total) if total else "?"))
+        self.settings.v_latest.set_color(None)
+
+    def _on_upd_ready(self, path: str) -> None:
+        self.settings.v_latest.setText(tr("upd_installing"))
+        logging.getLogger("guard").info("Обновление до %s: SHA-256 совпал, перезапускаюсь", self.update_info.latest)
+        try:
+            updates.install_and_restart(Path(path))
+        except OSError as e:
+            self._on_upd_failed(str(e))
+            return
+        self.quit()  # новая копия ждёт выхода этой и забирает мьютекс; фильтры WFP всё это время на месте
+
+    def _on_upd_failed(self, msg: str) -> None:
+        self.installing = False
+        logging.getLogger("guard").error("Обновление не удалось: %s", msg)
+        self.settings.render_update(self.update_info, False)
+        self.settings.upd_btn.setEnabled(True)
+        QMessageBox.critical(self, APP_TITLE, f"{tr('upd_failed')}\n{msg}")
 
     def _apply_update_badge(self) -> None:
         info = self.update_info
@@ -1053,11 +1112,13 @@ class MainWindow(QWidget):
             self.upd_btn.setFixedWidth(self.upd_btn.sizeHint().width())
 
     def _on_tray_message(self) -> None:
-        if self._tray_url:
-            self.open_url(self._tray_url)
-            self._tray_url = ""
-        else:
-            self.show_window()
+        url, self._tray_url = self._tray_url, ""
+        if url and url != "settings":
+            self.open_url(url)
+            return
+        self.show_window()
+        if url == "settings":
+            self.go(PAGES.index("settings"))
 
     @staticmethod
     def open_url(url: str) -> None:
