@@ -96,8 +96,12 @@ def install_and_restart(new_exe: Path) -> None:
     except OSError:
         os.replace(old, cur)
         raise
+    # без сброса служебных переменных PyInstaller новая копия решит, что она «ребёнок» этой, и станет
+    # работать из нашей _MEI-папки, которую наш загрузчик удалит при выходе (так падала 1.3.0)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_") and k != "_MEIPASS2"}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     # процесс уже с правами админа — дочерний наследует их, UAC не появится
-    subprocess.Popen([str(cur), "--after-update", str(os.getpid())], cwd=str(cur.parent),
+    subprocess.Popen([str(cur), "--after-update", str(os.getpid()), "--clean"], cwd=str(cur.parent), env=env,
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 

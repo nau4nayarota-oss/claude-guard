@@ -1,8 +1,17 @@
 """Claude Guard: пускает Claude в интернет только через VPN (TUN Happ)."""
-import ctypes
-import logging
+import os
 import sys
-from pathlib import Path
+
+# 1.3.0 при самообновлении запускала новую копию с унаследованными переменными PyInstaller: та работала
+# из _MEI-папки старой и падала, когда старая её удаляла. Такой запуск (без --clean) сразу повторяем
+# начисто — до любых импортов, пока папка ещё на месте. --clean не даёт уйти в цикл.
+if getattr(sys, "frozen", False) and "--after-update" in sys.argv and "--clean" not in sys.argv:
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    os.execv(sys.executable, [f'"{a}"' if " " in a else a for a in (sys.executable, *sys.argv[1:], "--clean")])
+
+import ctypes  # noqa: E402
+import logging  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 ERROR_ALREADY_EXISTS = 183
 
@@ -36,7 +45,6 @@ def main() -> int:
     if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         return 0
 
-    import os
     # DirectWrite игнорирует NoSubpixelAntialias и красит текст ClearType-каймой на чёрном фоне;
     # FreeType даёт чистое серое сглаживание
     os.environ.setdefault("QT_QPA_PLATFORM", "windows:fontengine=freetype")
