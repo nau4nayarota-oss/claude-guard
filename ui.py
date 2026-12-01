@@ -5,18 +5,21 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 
-from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, Signal, Slot)
-from PySide6.QtGui import QAction, QFont, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, QUrl, Signal,
+                            Slot)
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy,
-                               QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QStackedWidget, QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget)
 
 import apps
 import guard
 import i18n
 import monster
+import updates
 from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
 from i18n import tr
 from widgets import (P, AppList, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
@@ -29,7 +32,7 @@ THEMES = ("black", "graphite", "light")
 
 
 def load_prefs() -> dict:
-    d = {"theme": "black", "lang": "ru", "notify": True}
+    d = {"theme": "black", "lang": "ru", "notify": True, "autocheck": True, "notified": ""}
     try:
         d.update(json.loads(PREFS_PATH.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -72,6 +75,7 @@ QFrame#vline {{ background: {c['line']}; }}
 QLineEdit {{ background: {c['panel_hi']}; color: {c['text']}; border: 1px solid {c['line']}; padding: 6px 10px;
             selection-background-color: {c['red']}; }}
 QLineEdit:focus {{ border-color: {c['line_hi']}; }}
+QTextBrowser {{ background: {c['log_bg']}; color: {c['text']}; border: 1px solid {c['line']}; padding: 8px; }}
 """
 
 
@@ -123,6 +127,11 @@ def log_match(e: dict, group) -> bool:
 
 
 # --- фоновый поток ---
+
+class UpdateBridge(QObject):
+    """Сигнал из потока проверки обновлений в GUI-поток (сеть может думать до 10 с — окно не ждёт)."""
+    done = Signal(object)
+
 
 class GuardWorker(QObject):
     """Опрос процессов/сети и работа с WFP — в отдельном потоке, чтобы не дёргать анимации."""
@@ -706,13 +715,48 @@ class SettingsPage(Page):
         themes.changed.connect(lambda i: win.on_theme(THEMES[i]))
         g.add(SettingRow(tr("r_theme"), "", themes))
 
+        g = group("g_about")
+        g.add(SettingRow(tr("r_installed"), "", ValueLabel(f"v{guard.__version__}")))
+        self.v_latest = ValueLabel(tr("not_checked"))
+        g.add(SettingRow(tr("r_latest"), "", self.v_latest))
+        self.check_btn = SmallButton(tr("check_btn"))
+        self.check_btn.clicked.connect(lambda: win.check_updates(manual=True))
+        g.add(SettingRow(tr("r_check"), tr("r_check_hint"), self.check_btn))
+        self.autocheck = Switch()
+        self.autocheck.set_silent(win.prefs.get("autocheck", True))
+        self.autocheck.toggled.connect(win.on_autocheck)
+        g.add(SettingRow(tr("r_autocheck"), tr("r_autocheck_hint"), self.autocheck))
+        self.notes_box = QWidget()
+        nl = QVBoxLayout(self.notes_box)
+        nl.setContentsMargins(16, 8, 16, 14)
+        nl.setSpacing(8)
+        self.notes_title = QLabel()
+        self.notes_title.setFont(font("display", 10.5, QFont.DemiBold))
+        self.notes = QTextBrowser()
+        self.notes.setOpenExternalLinks(True)
+        self.notes.setFont(font("mono", 8.6))
+        self.notes.setMinimumHeight(150)
+        self.notes.setMaximumHeight(260)
+        self.notes.document().setDefaultStyleSheet(f"a {{ color: {P.red_soft.name()}; }}")
+        btns = QHBoxLayout()
+        self.dl_btn, rel_btn = SmallButton(tr("download")), SmallButton(tr("open_release"))
+        self.dl_btn.clicked.connect(lambda: win.open_url(win.update_info.download))
+        rel_btn.clicked.connect(lambda: win.open_url(win.update_info.url))
+        btns.addWidget(self.dl_btn)
+        btns.addWidget(rel_btn)
+        btns.addStretch(1)
+        nl.addWidget(self.notes_title)
+        nl.addWidget(self.notes)
+        nl.addLayout(btns)
+        self.notes_box.setVisible(False)
+        g.add(self.notes_box)
+        self.render_update(win.update_info, win.update_busy)
+
         g = group("g_versions")
         self.ver: dict[str, ValueLabel] = {}
-        for k, title in (("app", "Claude Guard"), ("desktop", tr("v_desktop")), ("code", tr("v_code")),
-                         ("updated", tr("v_updated"))):
+        for k, title in (("desktop", tr("v_desktop")), ("code", tr("v_code")), ("updated", tr("v_updated"))):
             self.ver[k] = ValueLabel()
             g.add(SettingRow(title, "", self.ver[k]))
-        self.ver["app"].setText(guard.__version__)
 
         g = group("g_other")
         bo = SmallButton(tr("open"))
@@ -722,6 +766,31 @@ class SettingsPage(Page):
         bd.clicked.connect(win.on_drop)
         g.add(SettingRow(tr("r_drop"), tr("r_drop_hint"), bd))
         self.v.addStretch(1)
+
+    def render_update(self, info: "updates.UpdateInfo | None", busy: bool) -> None:
+        self.check_btn.setEnabled(not busy)
+        show_notes = False
+        if busy:
+            self.v_latest.setText(tr("checking"))
+            self.v_latest.set_color(P.muted)
+        elif info is None:
+            self.v_latest.setText(tr("not_checked"))
+            self.v_latest.set_color(P.muted)
+        elif not info.ok:
+            self.v_latest.setText(tr("upd_err", e=info.error))
+            self.v_latest.set_color(P.red_soft)
+        elif not info.latest:
+            self.v_latest.setText(tr("upd_no_releases"))
+            self.v_latest.set_color(P.muted)
+        else:
+            state = tr("upd_avail", v=info.latest) if info.newer else tr("upd_none")
+            self.v_latest.setText(f"{info.latest} · {info.published} — {state}")
+            self.v_latest.set_color(P.red_soft if info.newer else None)
+            self.notes_title.setText(tr("whats_new", v=info.latest))
+            self.notes.setMarkdown(info.notes or "—")
+            self.dl_btn.setVisible(info.newer and bool(info.download))
+            show_notes = True
+        self.notes_box.setVisible(show_notes)
 
     def render(self, s: Snapshot) -> None:
         self.mode.set_index(1 if s.mode == MODE_SYSTEM else 0)
@@ -800,11 +869,17 @@ class MainWindow(QWidget):
         self._root.setContentsMargins(0, 0, 0, 0)
         self._root.setSpacing(0)
         self._body: QWidget | None = None
+        self.update_info: updates.UpdateInfo | None = None
+        self.update_busy = False
+        self._tray_url = ""  # куда вести по клику на уведомление об обновлении
+        self._upd = UpdateBridge()
+        self._upd.done.connect(self._on_update)
 
         self.tray = QSystemTrayIcon(self)
         self.tray_menu = QMenu()
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message)
 
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
         QShortcut(QKeySequence("Esc"), self, activated=lambda: self.isFullScreen() and self.showNormal())
@@ -834,6 +909,10 @@ class MainWindow(QWidget):
         QApplication.instance().aboutToQuit.connect(self._stop_worker)
         self.timer = QTimer(self, interval=1000, timeout=self.req_tick.emit)
         self.timer.start()
+        self._upd_timer = QTimer(self, interval=6 * 3600 * 1000, timeout=lambda: self.check_updates(False))
+        if self.prefs.get("autocheck", True):
+            self._upd_timer.start()
+            QTimer.singleShot(8000, lambda: self.check_updates(False))
 
         self.tray.show()
         self.setMinimumSize(560, 600)
@@ -876,6 +955,11 @@ class MainWindow(QWidget):
         self.fs_btn = IconButton(tr("fullscreen"))
         self.fs_btn.set_full(self.isFullScreen())
         self.fs_btn.clicked.connect(self.toggle_fullscreen)
+        self.upd_btn = SmallButton("", danger=True)
+        self.upd_btn.clicked.connect(lambda: self.go(PAGES.index("settings")))
+        self.upd_btn.setVisible(False)
+        top.addWidget(self.upd_btn, 0, Qt.AlignVCenter)
+        top.addSpacing(6)
         top.addWidget(self.fs_btn, 0, Qt.AlignVCenter)
         cv.addLayout(top)
 
@@ -900,6 +984,7 @@ class MainWindow(QWidget):
 
         self.stack.setCurrentIndex(self._page)
         self.side.select(self._page)
+        self._apply_update_badge()
         _dark_titlebar(self)
         if self._last is not None:
             self._prev_state = None
@@ -937,6 +1022,56 @@ class MainWindow(QWidget):
             self.req_mode.emit(MODE_SYSTEM)
         else:
             self.settings.mode.set_index(0)
+
+    # --- обновления ---
+
+    def check_updates(self, manual: bool = False) -> None:
+        if self.update_busy:
+            return
+        self.update_busy = True
+        self.settings.render_update(self.update_info, True)
+        threading.Thread(target=lambda: self._upd.done.emit(updates.check()), daemon=True).start()
+
+    def _on_update(self, info: updates.UpdateInfo) -> None:
+        self.update_busy = False
+        self.update_info = info
+        self.settings.render_update(info, False)
+        self._apply_update_badge()
+        # пуш про каждую новую версию — один раз, иначе надоест каждые 6 часов
+        if info.ok and info.newer and self.prefs.get("notified") != info.latest:
+            self.prefs["notified"] = info.latest
+            save_prefs(self.prefs)
+            self._tray_url = info.download or info.url
+            self.tray.showMessage(APP_TITLE, tr("tray_update", v=info.latest), self.tray.icon(), 10000)
+
+    def _apply_update_badge(self) -> None:
+        info = self.update_info
+        newer = bool(info and info.ok and info.newer)
+        self.upd_btn.setVisible(newer)
+        if newer:
+            self.upd_btn.setText(tr("top_update", v=info.latest))
+            self.upd_btn.setFixedWidth(self.upd_btn.sizeHint().width())
+
+    def _on_tray_message(self) -> None:
+        if self._tray_url:
+            self.open_url(self._tray_url)
+            self._tray_url = ""
+        else:
+            self.show_window()
+
+    @staticmethod
+    def open_url(url: str) -> None:
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def on_autocheck(self, on: bool) -> None:
+        self.prefs["autocheck"] = on
+        save_prefs(self.prefs)
+        if on:
+            self._upd_timer.start()
+            self.check_updates(False)
+        else:
+            self._upd_timer.stop()
 
     def on_notify(self, on: bool) -> None:
         self.prefs["notify"] = on
@@ -1022,6 +1157,7 @@ class MainWindow(QWidget):
 
     def _notify(self, text: str, warn: bool) -> None:
         if self.prefs.get("notify", True):
+            self._tray_url = ""  # клик по уведомлению о VPN открывает окно, а не страницу релиза
             self.tray.showMessage(APP_TITLE, text, QSystemTrayIcon.Warning if warn else self.tray.icon(),
                                   5000 if warn else 3000)
 
