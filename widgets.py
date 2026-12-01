@@ -7,7 +7,7 @@ from collections import deque
 from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QMenu, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractButton, QBoxLayout, QHBoxLayout, QLabel, QMenu, QToolTip, QVBoxLayout, QWidget
 
 from i18n import lang
 
@@ -817,8 +817,11 @@ class Select(HoverMixin, QAbstractButton):
         self.options, self.index = list(options), index
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(32)
-        self.setMinimumWidth(190)
+        self.setMinimumWidth(140)
         self.clicked.connect(self._open)
+
+    def sizeHint(self) -> QSize:
+        return QSize(220, 32)
 
     def set_index(self, i: int) -> None:
         self.index = i
@@ -847,9 +850,12 @@ class Select(HoverMixin, QAbstractButton):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
         p.drawPath(path)
-        p.setFont(font("display", 10))
+        f = font("display", 10)
+        p.setFont(f)
         p.setPen(P.text)
-        p.drawText(r.adjusted(12, 0, -30, 0), Qt.AlignVCenter | Qt.AlignLeft, self.options[self.index])
+        tr_ = r.adjusted(12, 0, -30, 0)
+        p.drawText(tr_, Qt.AlignVCenter | Qt.AlignLeft,
+                   QFontMetricsF(f).elidedText(self.options[self.index], Qt.ElideRight, tr_.width()))
         c = QPointF(r.right() - 15, r.center().y())
         p.setPen(QPen(P.muted, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawLine(QPointF(c.x() - 4, c.y() - 2), QPointF(c.x(), c.y() + 2))
@@ -887,17 +893,21 @@ class Card(QWidget):
 
 
 class SettingRow(HoverMixin, QWidget):
-    """Строка настройки: заголовок и подсказка слева, элементы управления справа."""
+    """Строка настройки: текст слева, управление справа. В узком окне управление уходит под текст,
+    чтобы длинное значение или кнопки не распирали страницу шире окна."""
+    TEXT_MIN = 220  # уже этого тексту тесно — складываем строку
 
     def __init__(self, title: str, hint: str = "", *controls: QWidget, vertical: bool = False):
         super().__init__()
         self._init_hover(160)
-        outer = QVBoxLayout(self) if vertical else QHBoxLayout(self)
-        outer.setContentsMargins(16, 11, 16, 11)
-        outer.setSpacing(10 if vertical else 14)
+        self._fixed = vertical
+        self._stacked: bool | None = None
+        self._outer = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self._outer.setContentsMargins(16, 11, 16, 11)
         texts = QVBoxLayout()
         texts.setSpacing(2)
         self.title = QLabel(title)
+        self.title.setWordWrap(True)
         self.title.setFont(font("display", 10.5))
         self.title.setStyleSheet(f"color: {P.text.name()}; background: transparent;")
         texts.addWidget(self.title)
@@ -908,15 +918,31 @@ class SettingRow(HoverMixin, QWidget):
             self.hint.setFont(font("mono", 7.8))
             self.hint.setStyleSheet(f"color: {P.muted.name()}; background: transparent;")
             texts.addWidget(self.hint)
-        outer.addLayout(texts, 1)
+        self._outer.addLayout(texts, 1)
+        self._box: QHBoxLayout | None = None
         if controls:
-            box = QHBoxLayout()
-            box.setSpacing(8)
-            if vertical:
-                box.addStretch(0)
+            self._box = QHBoxLayout()
+            self._box.setSpacing(8)
             for c in controls:
-                box.addWidget(c, 0, Qt.AlignVCenter)
-            outer.addLayout(box)
+                self._box.addWidget(c, 0, Qt.AlignVCenter)
+            self._outer.addLayout(self._box)
+        self._set_stacked(vertical)
+
+    def _set_stacked(self, on: bool) -> None:
+        if on == self._stacked:
+            return
+        self._stacked = on
+        self._outer.setDirection(QBoxLayout.TopToBottom if on else QBoxLayout.LeftToRight)
+        self._outer.setSpacing(8 if on else 14)
+        if self._box is not None:
+            self._outer.setAlignment(self._box, (Qt.AlignLeft if on else Qt.AlignRight) | Qt.AlignVCenter)
+
+    def resizeEvent(self, e):
+        if not self._fixed and self._box is not None:
+            m = self._outer.contentsMargins()
+            need = self._box.sizeHint().width() + self.TEXT_MIN + self._outer.spacing() + m.left() + m.right()
+            self._set_stacked(self.width() < need)
+        super().resizeEvent(e)
 
     def paintEvent(self, e):
         if self._hover > 0.01:
@@ -931,6 +957,9 @@ class ValueLabel(QLabel):
         self.setFont(font("mono", 9.4))
         self.set_color(None)
         self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # длинное значение (версия, ошибка) переносится, а не раздвигает страницу
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
     def set_color(self, c: QColor | None) -> None:
         name = (c or P.text).name()
@@ -941,6 +970,15 @@ class ValueLabel(QLabel):
     def setText(self, text: str) -> None:
         if text != self.text():
             super().setText(text)
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        # у переносимой QLabel Qt занижает ширину и рвёт строку даже в широком окне — просим строку целиком
+        h = super().sizeHint()
+        return QSize(int(QFontMetricsF(self.font()).horizontalAdvance(self.text())) + 4, h.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(min(self.sizeHint().width(), 80), super().minimumSizeHint().height())
 
 
 class PathList(QWidget):

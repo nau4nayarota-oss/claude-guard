@@ -963,6 +963,7 @@ class MainWindow(QWidget):
         names = _vbox(spacing=0)
         t1 = QLabel("CLAUDE GUARD")
         t1.setFont(font("display", 15, QFont.Bold, 5))
+        t1.setMinimumWidth(t1.sizeHint().width())  # название не поджимаем, ужимается остальное
         t2 = QLabel("by pxn1kx")
         t2.setFont(font("mono", 8, QFont.Normal, 2))
         t2.setStyleSheet(f"color: {P.muted.name()};")
@@ -1109,6 +1110,7 @@ class MainWindow(QWidget):
         self.upd_btn.setVisible(newer)
         if newer:
             self.upd_btn.setText(tr("top_update", v=info.latest))
+            self.upd_btn.setToolTip(tr("tray_update", v=info.latest))
             self.upd_btn.setFixedWidth(self.upd_btn.sizeHint().width())
 
     def _on_tray_message(self) -> None:
