@@ -607,6 +607,8 @@ def _smooth(path: QPainterPath, pts: list[QPointF]) -> None:
 class TrafficPanel(HoverMixin, QWidget):
     """Скорость по TUN слева, справа график, который плавно едет между замерами. Точки ставятся по времени
     замера, а не по номеру: замер, пришедший на 100 мс позже, больше не останавливает и не дёргает ленту."""
+    MIN_WINDOW_S = 30.0  # пока данных мало, окно — по данным: иначе первые минуты всё сжато у правого края
+    MIN_PX_PER_POINT = 2.5  # плотнее — линия превращается в частокол, поэтому усредняем по нескольку секунд
 
     def __init__(self, label: str, peak_word: str, n: int = 61, height: int = 112):
         super().__init__()
@@ -635,11 +637,27 @@ class TrafficPanel(HoverMixin, QWidget):
         self.ts.append(time.monotonic())
         self.rx_text, self.tx_text, self.sub = rate_text(rx), rate_text(tx), sub
 
-    def _time_axis(self, p: QPainter, area: QRectF) -> None:
+    def _view(self, width: float, now: float) -> tuple[list[tuple[float, float, float]], float]:
+        """Что рисовать: точки (время, rx, tx) и ширину окна в секундах."""
+        max_w = float(self.N - 2)
+        age = now - self.ts[0] if self.ts else 0.0
+        window = max(min(max_w, self.MIN_WINDOW_S), min(max_w, age))
+        k = max(1, math.ceil(self.MIN_PX_PER_POINT * window / max(width, 1.0)))  # секунд в одной точке
+        rows = list(zip(self.ts, self.rx, self.tx))
+        if k == 1:
+            return rows, window
+        # корзины привязаны к абсолютному времени, а не к началу данных — точки не «плавают» с новым замером
+        buckets: dict[int, list] = {}
+        for row in rows:
+            buckets.setdefault(int(row[0] // k), []).append(row)
+        out = [(sum(r[0] for r in b) / len(b), sum(r[1] for r in b) / len(b), sum(r[2] for r in b) / len(b))
+               for _, b in sorted(buckets.items())]
+        return out, window
+
+    def _time_axis(self, p: QPainter, area: QRectF, window: float) -> None:
         """Подписи времени под графиком: едут вместе с ним, шаг под длину окна (минута — 15 с, 5 минут — минута)."""
-        window = self.N - 2
         step = area.width() / window
-        every = 15 if window <= 90 else 60 if window <= 600 else 300
+        every = 15 if window <= 90 else 30 if window <= 200 else 60 if window <= 600 else 300
         fmt = "%H:%M:%S" if every < 60 else "%H:%M"
         now = time.time()  # тот же темп, что у точек графика (они по monotonic)
         f = font("mono", 6.8, QFont.Normal, 0.6)
@@ -657,10 +675,10 @@ class TrafficPanel(HoverMixin, QWidget):
                 p.drawText(QRectF(x - w / 2 - 2, area.bottom() + 3, w + 4, 13), Qt.AlignCenter, label)
             t += every
 
-    def _points(self, vals, area: QRectF, now: float) -> list[QPointF]:
-        step = area.width() / (self.N - 2)  # px на секунду
-        pts = [QPointF(area.right() - (now - t) * step, area.bottom() - min(1.0, v / self._mx) * area.height())
-               for t, v in zip(self.ts, vals)]
+    def _points(self, rows, col: int, area: QRectF, now: float, window: float) -> list[QPointF]:
+        step = area.width() / window  # px на секунду
+        pts = [QPointF(area.right() - (now - r[0]) * step, area.bottom() - min(1.0, r[col] / self._mx) * area.height())
+               for r in rows]
         pts.append(QPointF(area.right(), pts[-1].y()))
         return pts
 
@@ -694,16 +712,19 @@ class TrafficPanel(HoverMixin, QWidget):
         for i in range(4):
             y = area.top() + area.height() * i / 3
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
-        self._time_axis(p, area)
         now = time.monotonic()
+        rows, window = self._view(area.width(), now)
+        self._time_axis(p, area, window)
         dt, self._last_paint = min(0.25, now - self._last_paint), now
 
-        if self.rx:
-            target = max(max(self.rx), max(self.tx), 8192.0) * 1.25
+        if rows:
+            seen = [r for r in rows if now - r[0] <= window + 3]
+            target = max(max(r[1] for r in seen), max(r[2] for r in seen), 8192.0) * 1.25 if seen else 8192.0
             self._mx += (target - self._mx) * (1 - math.exp(-dt * 2.5))  # масштаб по высоте едет плавно
+            raw_peak = max((max(a, b) for t, a, b in zip(self.ts, self.rx, self.tx) if now - t <= window), default=0)
             p.save()
             p.setClipRect(area.adjusted(0, -4, 0, 1))
-            rx_pts = self._points(self.rx, area, now)
+            rx_pts = self._points(rows, 1, area, now, window)
             line = QPainterPath()
             _smooth(line, rx_pts)
             fill = QPainterPath(line)
@@ -718,7 +739,7 @@ class TrafficPanel(HoverMixin, QWidget):
             p.setPen(QPen(alpha(P.text, 210), 1.5))
             p.drawPath(line)
             tx_line = QPainterPath()
-            tx_pts = self._points(self.tx, area, now)
+            tx_pts = self._points(rows, 2, area, now, window)
             _smooth(tx_line, tx_pts)
             p.setPen(QPen(alpha(P.red_soft, 200), 1.3))
             p.drawPath(tx_line)
@@ -733,7 +754,7 @@ class TrafficPanel(HoverMixin, QWidget):
             p.setFont(font("mono", 6.8, QFont.Normal, 1))
             p.setPen(P.muted)
             p.drawText(QRectF(area.left(), r.top() + 6, area.width(), 14), Qt.AlignRight | Qt.AlignVCenter,
-                       f"{self.peak_word} {rate_text(self._mx / 1.25)}")
+                       f"{self.peak_word} {rate_text(raw_peak)}")  # настоящий пик, а не усреднённый
 
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(mix(P.line, P.line_hi, self._hover), 1))
