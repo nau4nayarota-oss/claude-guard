@@ -49,17 +49,26 @@ Copyright (c) 2026 pxn1kx. Все права защищены. All rights reserv
 включая потерю данных, блокировку аккаунтов, раскрытие IP-адреса
 и перебои в работе сети.
 
-5. ПРОЧЕЕ
+5. АНОНИМНАЯ СТАТИСТИКА
 
-5.1. Нарушение условий автоматически прекращает ваше право
+Раз в сутки Программа отправляет Автору случайный идентификатор
+установки и номер версии — чтобы видеть, сколько людей ею пользуется.
+IP-адрес, имя, сведения о компьютере и сетевой активности
+не сохраняются. Отключается в настройках: «О версии» → «Анонимная
+статистика». Код сервера — в папке stats-worker официального
+репозитория.
+
+6. ПРОЧЕЕ
+
+6.1. Нарушение условий автоматически прекращает ваше право
      на использование Программы.
-5.2. Автор может изменять условия; новая редакция действует
+6.2. Автор может изменять условия; новая редакция действует
      с момента публикации в официальном репозитории.
-5.3. Claude — товарный знак Anthropic PBC. Программа не связана
+6.3. Claude — товарный знак Anthropic PBC. Программа не связана
      с Anthropic и не одобрена ею. Названия других программ указаны
      только для описания совместимости.
-5.4. Разрешения и вопросы: https://github.com/nau4nayarota-oss
-5.5. При расхождении русского и английского текста приоритет
+6.4. Разрешения и вопросы: https://github.com/nau4nayarota-oss
+6.5. При расхождении русского и английского текста приоритет
      у русского.
 
 ======================================================================
@@ -107,14 +116,22 @@ The Author is not liable for any damage arising from the use of, or
 inability to use, the Software, including data loss, account bans,
 IP address exposure and network outages.
 
-5. MISCELLANEOUS
+5. ANONYMOUS STATISTICS
 
-5.1. Any breach of these terms automatically terminates your right
+Once a day the Software sends the Author a random install identifier
+and its version number, to show how many people use it. No IP address,
+name, computer details or network activity is stored. It can be turned
+off in Settings: About -> Anonymous statistics. The server code is in
+the stats-worker folder of the official repository.
+
+6. MISCELLANEOUS
+
+6.1. Any breach of these terms automatically terminates your right
      to use the Software.
-5.2. The Author may change these terms; a new version takes effect
+6.2. The Author may change these terms; a new version takes effect
      once published in the official repository.
-5.3. Claude is a trademark of Anthropic PBC. The Software is not
+6.3. Claude is a trademark of Anthropic PBC. The Software is not
      affiliated with or endorsed by Anthropic. Other product names are
      mentioned only to describe compatibility.
-5.4. Permissions and questions: https://github.com/nau4nayarota-oss
-5.5. If the Russian and English texts differ, the Russian text prevails.
+6.4. Permissions and questions: https://github.com/nau4nayarota-oss
+6.5. If the Russian and English texts differ, the Russian text prevails.

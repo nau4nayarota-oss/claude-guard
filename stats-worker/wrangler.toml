@@ -1,0 +1,9 @@
+name = "claude-guard-stats"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "claude-guard-stats"
+database_id = "9a42a01f-9c72-496b-9336-5a082cea91ef"

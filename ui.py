@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, QUrl, Signal,
@@ -21,6 +22,7 @@ import apps
 import guard
 import i18n
 import monster
+import telemetry
 import updates
 from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
 from i18n import tr
@@ -34,7 +36,7 @@ THEMES = ("black", "graphite", "light")
 
 
 def load_prefs() -> dict:
-    d = {"theme": "black", "lang": "ru", "notify": True, "autocheck": True, "notified": ""}
+    d = {"theme": "black", "lang": "ru", "notify": True, "autocheck": True, "notified": "", "stats": True}
     try:
         d.update(json.loads(PREFS_PATH.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -137,6 +139,7 @@ class UpdateBridge(QObject):
     ready = Signal(str)
     failed = Signal(str)
     build = Signal(str)
+    stats = Signal(str)
 
 
 class GuardWorker(QObject):
@@ -738,6 +741,10 @@ class SettingsPage(Page):
         self.autocheck.set_silent(win.prefs.get("autocheck", True))
         self.autocheck.toggled.connect(win.on_autocheck)
         g.add(SettingRow(tr("r_autocheck"), tr("r_autocheck_hint"), self.autocheck))
+        self.stats = Switch()
+        self.stats.set_silent(win.prefs.get("stats", True))
+        self.stats.toggled.connect(win.on_stats)
+        g.add(SettingRow(tr("r_stats"), tr("r_stats_hint"), self.stats))
         self.notes_box = QWidget()
         nl = QVBoxLayout(self.notes_box)
         nl.setContentsMargins(16, 8, 16, 14)
@@ -901,6 +908,8 @@ class MainWindow(QWidget):
         self._upd.ready.connect(self._on_upd_ready)
         self._upd.failed.connect(self._on_upd_failed)
         self._upd.build.connect(self._on_build)
+        self._upd.stats.connect(self._on_stats)
+        self._stats_busy = False
         self.installing = False
         self.build_state: str | None = None  # None — ещё проверяется
         self._build_busy = False
@@ -945,6 +954,10 @@ class MainWindow(QWidget):
             QTimer.singleShot(8000, lambda: self.check_updates(False))
         QTimer.singleShot(20000, updates.cleanup_old)
         QTimer.singleShot(5000, self.verify_build)
+        # раз в сутки: таймер раз в час только проверяет, наступил ли новый день
+        self._stats_timer = QTimer(self, interval=3600 * 1000, timeout=self.send_stats)
+        self._stats_timer.start()
+        QTimer.singleShot(30000, self.send_stats)
         if "--after-update" in sys.argv:
             logging.getLogger("guard").info("Обновление установлено: v%s", guard.__version__)
             QTimer.singleShot(2500, lambda: self.tray.showMessage(APP_TITLE, tr("upd_done", v=guard.__version__),
@@ -1158,6 +1171,31 @@ class MainWindow(QWidget):
                                       10000)
         elif state == updates.BUILD_OFFICIAL:
             log.info("Сборка официальная: SHA-256 совпал с релизом v%s", guard.__version__)
+
+    def send_stats(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        # считаем только настоящие установки (exe), запуски из исходников при разработке — нет
+        if (not updates.can_self_update() or not self.prefs.get("stats", True) or self._stats_busy
+                or self.prefs.get("stats_day") == today):
+            return
+        if not self.prefs.get("stats_id"):
+            self.prefs["stats_id"] = uuid.uuid4().hex
+            save_prefs(self.prefs)
+        self._stats_busy = True
+        sid = self.prefs["stats_id"]
+        threading.Thread(target=lambda: self._upd.stats.emit(today if telemetry.ping(sid) else ""),
+                         daemon=True).start()
+
+    def _on_stats(self, day: str) -> None:
+        self._stats_busy = False
+        if day:
+            self.prefs["stats_day"] = day
+            save_prefs(self.prefs)
+
+    def on_stats(self, on: bool) -> None:
+        self.prefs["stats"] = on
+        save_prefs(self.prefs)
+        self.send_stats()
 
     def _apply_banners(self) -> None:
         bad = self.build_state == updates.BUILD_UNOFFICIAL

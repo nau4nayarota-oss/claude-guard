@@ -159,11 +159,18 @@ wfp.py       — ctypes-обёртка Windows Filtering Platform
 detect.py    — поиск exe Claude, VPN-клиента, TUN-адаптера, маршрута
 apps.py      — пресеты программ, поиск установленных и процессов с сетью
 ui.py        — окно, страницы, трей, фоновый поток опроса
+updates.py   — обновления и проверка официальной сборки через GitHub Releases
+telemetry.py — анонимный счётчик активных установок
+stats-worker/ — сервер счётчика (Cloudflare Worker + D1)
 widgets.py   — кастомные виджеты, темы
 monster.py   — анимированный монстр и иконки
 i18n.py      — строки RU/EN
 assets/      — слои монстра, иконка
 ```
+
+## 📊 Анонимная статистика
+
+Раз в сутки программа отправляет случайный ID установки и номер версии — так видно, сколько людей ею пользуется. IP-адрес, имя, данные о компьютере и сетевой активности не сохраняются. Считаются только установленные exe, запуски из исходников — нет. Выключается в *Настройки → О версии → «Анонимная статистика»*. Код сервера — [`stats-worker/`](stats-worker/worker.js).
 
 ## 📜 Лицензия
 
@@ -196,6 +203,8 @@ assets/      — слои монстра, иконка
 **Install**: grab `ClaudeGuard.exe` from [Releases](https://github.com/nau4nayarota-oss/claude-guard/releases/latest), run it (admin rights required), press **Enable protection**.
 
 **Build**: `pip install -r requirements.txt`, `python main.py`; exe — `pyinstaller --noconfirm ClaudeGuard.spec`.
+
+**Anonymous statistics**: once a day the app sends a random install ID and its version so the author can see how many people use it. No IP address, name, PC or network data is stored; only the installed exe reports, not source runs. Turn it off in *Settings → About → Anonymous statistics*. Server code: [`stats-worker/`](stats-worker/worker.js).
 
 **License**: © 2026 pxn1kx, **all rights reserved** — source-available, not open source. Free to use on your own devices and to build for yourself; selling, re-uploading, redistributing, publishing modified versions or reusing the code, design or logo is not allowed. Share a link to this repository only. Provided as is, without warranty. Full text: [LICENSE](LICENSE).
 

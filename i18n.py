@@ -93,6 +93,9 @@ T = {
         "r_build": "Сборка", "build_checking": "проверяю…", "build_official": "официальная ✓",
         "build_unofficial": "неофициальная — не совпадает с релизом", "build_source": "из исходников",
         "build_unknown": "не удалось проверить",
+        "r_stats": "Анонимная статистика",
+        "r_stats_hint": "раз в сутки: случайный ID установки и версия — чтобы автор видел, сколько людей "
+                        "пользуется. IP и данные о ПК не сохраняются",
         "r_free": "Программа бесплатная",
         "r_free_hint": "Если ты за неё заплатил — тебя обманули. Оригинал только на GitHub",
         "github_btn": "GITHUB", "ban_ok": "ПОНЯТНО", "ban_get": "СКАЧАТЬ ОРИГИНАЛ",
@@ -192,6 +195,9 @@ T = {
         "r_build": "Build", "build_checking": "checking…", "build_official": "official ✓",
         "build_unofficial": "unofficial — doesn't match the release", "build_source": "from source",
         "build_unknown": "couldn't verify",
+        "r_stats": "Anonymous statistics",
+        "r_stats_hint": "once a day: a random install ID and the version, so the author can see how many people "
+                        "use it. No IP or PC data is stored",
         "r_free": "Claude Guard is free",
         "r_free_hint": "If you paid for it, you were scammed. The original is only on GitHub",
         "github_btn": "GITHUB", "ban_ok": "GOT IT", "ban_get": "GET THE ORIGINAL",

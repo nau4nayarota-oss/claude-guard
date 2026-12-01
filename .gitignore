@@ -4,3 +4,7 @@ __pycache__/
 build/
 dist/
 *.log
+node_modules/
+.wrangler/
+.env
+.dev.vars

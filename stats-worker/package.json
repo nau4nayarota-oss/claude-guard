@@ -1,0 +1,10 @@
+{
+  "name": "claude-guard-stats",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
+  }
+}
