@@ -1,6 +1,7 @@
 """Виджеты в стиле pxn1kx: монохром, глитч, рубленые углы. Цвета берутся из палитры P в момент отрисовки."""
 import math
 import random
+import time
 from collections import deque
 
 from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
@@ -464,7 +465,7 @@ def _smooth(path: QPainterPath, pts: list[QPointF]) -> None:
 class TrafficPanel(HoverMixin, QWidget):
     """Скорость по TUN слева, справа график, который плавно едет между замерами."""
 
-    def __init__(self, label: str, peak_word: str, n: int = 61, height: int = 100):
+    def __init__(self, label: str, peak_word: str, n: int = 61, height: int = 112):
         super().__init__()
         self._init_hover()
         self.N = n
@@ -478,6 +479,7 @@ class TrafficPanel(HoverMixin, QWidget):
         self._clock = QElapsedTimer()
         self._clock.start()
         self._t_push = 0
+        self._wall_push = time.time()
         self._timer = QTimer(self, interval=33, timeout=lambda: _visible(self) and self.update())
         self._timer.start()
 
@@ -486,6 +488,29 @@ class TrafficPanel(HoverMixin, QWidget):
         self.tx.append(tx)
         self.rx_text, self.tx_text, self.sub = rate_text(rx), rate_text(tx), sub
         self._t_push = self._clock.elapsed()
+        self._wall_push = time.time()
+
+    def _time_axis(self, p: QPainter, area: QRectF, frac: float) -> None:
+        """Подписи времени под графиком: едут вместе с ним, шаг под длину окна (минута — 15 с, 5 минут — минута)."""
+        window = self.N - 2
+        step = area.width() / window
+        every = 15 if window <= 90 else 60 if window <= 600 else 300
+        fmt = "%H:%M:%S" if every < 60 else "%H:%M"
+        now = self._wall_push + frac  # тот же сдвиг, что у точек графика
+        f = font("mono", 6.8, QFont.Normal, 0.6)
+        fm = QFontMetricsF(f)
+        p.setFont(f)
+        t = math.ceil((now - window) / every) * every
+        while t <= now:
+            x = area.right() - (now - t) * step
+            p.setPen(QPen(P.line, 1, Qt.DotLine))
+            p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+            label = time.strftime(fmt, time.localtime(t))
+            w = fm.horizontalAdvance(label)
+            if area.left() <= x - w / 2 and x + w / 2 <= area.right() + 6:
+                p.setPen(P.muted)
+                p.drawText(QRectF(x - w / 2 - 2, area.bottom() + 3, w + 4, 13), Qt.AlignCenter, label)
+            t += every
 
     def _points(self, vals, area: QRectF, frac: float) -> list[QPointF]:
         step = area.width() / (self.N - 2)
@@ -516,18 +541,20 @@ class TrafficPanel(HoverMixin, QWidget):
         p.drawText(QPointF(r.left() + 14, r.top() + 87), self.sub)
 
         split = r.left() + 160
-        area = QRectF(split + 14, r.top() + 22, r.right() - split - 28, r.height() - 36)
+        # снизу место под подписи времени
+        area = QRectF(split + 14, r.top() + 22, r.right() - split - 28, r.height() - 50)
         p.setPen(QPen(P.line, 1))
         p.drawLine(QPointF(split, r.top() + 14), QPointF(split, r.bottom() - 14))
         p.setPen(QPen(P.line, 1, Qt.DashLine))
         for i in range(4):
             y = area.top() + area.height() * i / 3
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+        frac = min(1.0, (self._clock.elapsed() - self._t_push) / 1000)
+        self._time_axis(p, area, frac)
 
         if self.rx:
             target = max(max(self.rx), max(self.tx), 8192.0) * 1.25
             self._mx += (target - self._mx) * 0.08
-            frac = min(1.0, (self._clock.elapsed() - self._t_push) / 1000)
             p.save()
             p.setClipRect(area.adjusted(0, -4, 0, 1))
             rx_pts = self._points(self.rx, area, frac)
