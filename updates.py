@@ -16,7 +16,11 @@ import guard
 
 REPO = "nau4nayarota-oss/claude-guard"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
+TAGS = f"https://api.github.com/repos/{REPO}/releases/tags/"
 RELEASES = f"https://github.com/{REPO}/releases"
+HOME = f"https://github.com/{REPO}"
+
+BUILD_OFFICIAL, BUILD_UNOFFICIAL, BUILD_SOURCE, BUILD_UNKNOWN = "official", "unofficial", "source", "unknown"
 
 
 @dataclass
@@ -37,12 +41,23 @@ def _ver(s: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", s)[:4])
 
 
-def check(current: str = guard.__version__, timeout: float = 10) -> UpdateInfo:
-    req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json",
+def _get_json(url: str, current: str, timeout: float) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                "User-Agent": f"ClaudeGuard/{current}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _exe_asset(d: dict) -> tuple[dict, str]:
+    """exe-ассет релиза и его SHA-256, который GitHub посчитал сам при загрузке."""
+    asset = next((a for a in d.get("assets") or [] if str(a.get("name", "")).lower().endswith(".exe")), {})
+    digest = str(asset.get("digest") or "")
+    return asset, digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else ""
+
+
+def check(current: str = guard.__version__, timeout: float = 10) -> UpdateInfo:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            d = json.load(r)
+        d = _get_json(API, current, timeout)
     except urllib.error.HTTPError as e:
         if e.code == 404:  # у репозитория ещё нет ни одного релиза
             return UpdateInfo(ok=True)
@@ -50,13 +65,43 @@ def check(current: str = guard.__version__, timeout: float = 10) -> UpdateInfo:
     except (OSError, ValueError) as e:
         return UpdateInfo(ok=False, error=str(e)[:160])
     tag = str(d.get("tag_name") or "")
-    asset = next((a for a in d.get("assets") or [] if str(a.get("name", "")).lower().endswith(".exe")), {})
-    digest = str(asset.get("digest") or "")
+    asset, sha = _exe_asset(d)
     return UpdateInfo(ok=True, latest=tag, newer=bool(tag) and _ver(tag) > _ver(current),
                       notes=str(d.get("body") or ""), url=str(d.get("html_url") or RELEASES),
-                      download=str(asset.get("browser_download_url") or ""),
-                      sha256=digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else "",
+                      download=str(asset.get("browser_download_url") or ""), sha256=sha,
                       size=int(asset.get("size") or 0), published=str(d.get("published_at") or "")[:10])
+
+
+def verify_build(current: str = guard.__version__, timeout: float = 10) -> str:
+    """Сверяет SHA-256 запущенного exe с релизом той же версии: перепакованную или изменённую копию
+    (например, перепроданную) видно сразу, даже если номер версии в ней настоящий."""
+    if not can_self_update():
+        return BUILD_SOURCE
+    try:
+        d = _get_json(TAGS + f"v{current}", current, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return BUILD_UNKNOWN
+        # релиза с такой версией нет — exe не наш; но только если сам репозиторий отвечает,
+        # иначе переезд или закрытие репозитория пометит неофициальными всех
+        try:
+            _get_json(API, current, timeout)
+        except (OSError, ValueError):
+            return BUILD_UNKNOWN
+        return BUILD_UNOFFICIAL
+    except (OSError, ValueError):
+        return BUILD_UNKNOWN
+    want = _exe_asset(d)[1]
+    if not want:
+        return BUILD_UNKNOWN
+    h = hashlib.sha256()
+    try:
+        with open(sys.executable, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return BUILD_UNKNOWN
+    return BUILD_OFFICIAL if h.hexdigest() == want else BUILD_UNOFFICIAL
 
 
 def can_self_update() -> bool:

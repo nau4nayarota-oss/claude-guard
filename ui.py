@@ -24,7 +24,7 @@ import monster
 import updates
 from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
 from i18n import tr
-from widgets import (P, AppList, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
+from widgets import (P, AppList, Banner, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
                      SectionLabel, Segmented, Select, SettingRow, SmallButton, StatTile, Switch, TrafficPanel,
                      ValueLabel, bytes_text, font, rate_text)
 
@@ -89,7 +89,7 @@ _TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-кли�
          ("Защита включена", "ON"), ("Защита выключена", "OFF"), ("Все фильтры", "WFP"), ("Фильтры", "WFP"),
          ("Режим защиты", "MODE"), ("Локальная сеть", "LAN"), ("Под защитой", "EXE"), ("Новый exe", "+EXE"),
          ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Своя программа", "CFG"), ("Пресет", "CFG"),
-         ("Обновление", "UPD"), ("Автозапуск", "SYS"), ("Старт", "SYS"))
+         ("Обновление", "UPD"), ("Сборка", "UPD"), ("Автозапуск", "SYS"), ("Старт", "SYS"))
 LOG_GROUPS = (None, {"VPN", "TUN"}, {"WFP", "ON", "OFF", "MODE", "LAN"}, {"EXE", "+EXE", "-EXE", "CFG", "UPD"}, "err")
 PAGES = ("home", "apps", "stats", "logs", "settings")
 
@@ -136,6 +136,7 @@ class UpdateBridge(QObject):
     progress = Signal(int, int)
     ready = Signal(str)
     failed = Signal(str)
+    build = Signal(str)
 
 
 class GuardWorker(QObject):
@@ -722,6 +723,12 @@ class SettingsPage(Page):
 
         g = group("g_about")
         g.add(SettingRow(tr("r_installed"), "", ValueLabel(f"v{guard.__version__}")))
+        self.v_build = ValueLabel()
+        g.add(SettingRow(tr("r_build"), "", self.v_build))
+        self.render_build(win.build_state)
+        gh = SmallButton(tr("github_btn"))
+        gh.clicked.connect(lambda: win.open_url(updates.HOME))
+        g.add(SettingRow(tr("r_free"), tr("r_free_hint"), gh))
         self.v_latest = ValueLabel(tr("not_checked"))
         g.add(SettingRow(tr("r_latest"), "", self.v_latest))
         self.check_btn = SmallButton(tr("check_btn"))
@@ -774,6 +781,11 @@ class SettingsPage(Page):
         bd.clicked.connect(win.on_drop)
         g.add(SettingRow(tr("r_drop"), tr("r_drop_hint"), bd))
         self.v.addStretch(1)
+
+    def render_build(self, state: str | None) -> None:
+        self.v_build.setText(tr(f"build_{state or 'checking'}"))
+        self.v_build.set_color(P.red_soft if state == updates.BUILD_UNOFFICIAL
+                               else None if state == updates.BUILD_OFFICIAL else P.muted)
 
     def render_update(self, info: "updates.UpdateInfo | None", busy: bool) -> None:
         self.check_btn.setEnabled(not busy)
@@ -888,7 +900,10 @@ class MainWindow(QWidget):
         self._upd.progress.connect(self._on_upd_progress)
         self._upd.ready.connect(self._on_upd_ready)
         self._upd.failed.connect(self._on_upd_failed)
+        self._upd.build.connect(self._on_build)
         self.installing = False
+        self.build_state: str | None = None  # None — ещё проверяется
+        self._build_busy = False
 
         self.tray = QSystemTrayIcon(self)
         self.tray_menu = QMenu()
@@ -929,6 +944,7 @@ class MainWindow(QWidget):
             self._upd_timer.start()
             QTimer.singleShot(8000, lambda: self.check_updates(False))
         QTimer.singleShot(20000, updates.cleanup_old)
+        QTimer.singleShot(5000, self.verify_build)
         if "--after-update" in sys.argv:
             logging.getLogger("guard").info("Обновление установлено: v%s", guard.__version__)
             QTimer.singleShot(2500, lambda: self.tray.showMessage(APP_TITLE, tr("upd_done", v=guard.__version__),
@@ -984,6 +1000,20 @@ class MainWindow(QWidget):
         top.addWidget(self.fs_btn, 0, Qt.AlignVCenter)
         cv.addLayout(top)
 
+        self.banners = QWidget()
+        bl = _vbox(self.banners, 8)
+        bl.setContentsMargins(22, 0, 18, 8)
+        get = SmallButton(tr("ban_get"), danger=True)
+        get.clicked.connect(lambda: self.open_url(updates.RELEASES + "/latest"))
+        self.ban_bad = Banner(tr("ban_bad"), tr("ban_bad_hint"), get, danger=True)
+        gh, ok = SmallButton(tr("github_btn")), SmallButton(tr("ban_ok"))
+        gh.clicked.connect(lambda: self.open_url(updates.HOME))
+        ok.clicked.connect(self._ack_free)
+        self.ban_free = Banner(tr("ban_free"), tr("ban_free_hint"), gh, ok)
+        bl.addWidget(self.ban_bad)
+        bl.addWidget(self.ban_free)
+        cv.addWidget(self.banners)
+
         self.stack = QStackedWidget()
         self.home = HomePage(self)
         self.appsp = AppsPage(self)
@@ -1006,6 +1036,7 @@ class MainWindow(QWidget):
         self.stack.setCurrentIndex(self._page)
         self.side.select(self._page)
         self._apply_update_badge()
+        self._apply_banners()
         _dark_titlebar(self)
         if self._last is not None:
             self._prev_state = None
@@ -1058,6 +1089,8 @@ class MainWindow(QWidget):
         self.update_info = info
         self.settings.render_update(info, False)
         self._apply_update_badge()
+        if self.build_state == updates.BUILD_UNKNOWN:  # при старте не было сети — пробуем заодно с обновлениями
+            self.verify_build()
         # пуш про каждую новую версию — один раз, иначе надоест каждые 6 часов
         if info.ok and info.newer and self.prefs.get("notified") != info.latest:
             self.prefs["notified"] = info.latest
@@ -1103,6 +1136,40 @@ class MainWindow(QWidget):
         self.settings.render_update(self.update_info, False)
         self.settings.upd_btn.setEnabled(True)
         QMessageBox.critical(self, APP_TITLE, f"{tr('upd_failed')}\n{msg}")
+
+    def verify_build(self) -> None:
+        if self._build_busy:
+            return
+        self._build_busy = True
+        threading.Thread(target=lambda: self._upd.build.emit(updates.verify_build()), daemon=True).start()
+
+    def _on_build(self, state: str) -> None:
+        self._build_busy = False
+        first = self.build_state is None
+        self.build_state = state
+        self.settings.render_build(state)
+        self._apply_banners()
+        log = logging.getLogger("guard")
+        if state == updates.BUILD_UNOFFICIAL:
+            log.warning("Сборка не совпадает с релизом v%s на GitHub — exe мог быть изменён", guard.__version__)
+            if first:
+                self._tray_url = updates.RELEASES + "/latest"
+                self.tray.showMessage(APP_TITLE, f"{tr('ban_bad')}. {tr('ban_bad_hint')}", QSystemTrayIcon.Warning,
+                                      10000)
+        elif state == updates.BUILD_OFFICIAL:
+            log.info("Сборка официальная: SHA-256 совпал с релизом v%s", guard.__version__)
+
+    def _apply_banners(self) -> None:
+        bad = self.build_state == updates.BUILD_UNOFFICIAL
+        free = not bad and not self.prefs.get("free_ack")
+        self.ban_bad.setVisible(bad)
+        self.ban_free.setVisible(free)
+        self.banners.setVisible(bad or free)
+
+    def _ack_free(self) -> None:
+        self.prefs["free_ack"] = True
+        save_prefs(self.prefs)
+        self._apply_banners()
 
     def _apply_update_badge(self) -> None:
         info = self.update_info

@@ -727,25 +727,52 @@ class SectionLabel(QWidget):
         self.right_color: QColor | None = None
         self.setFixedHeight(18)
 
+    ROW = 18
+
     def set_right(self, text: str, color: QColor | None = None) -> None:
         self.right, self.right_color = text, color
+        self._relayout()
         self.update()
+
+    @staticmethod
+    def _font() -> QFont:
+        return font("mono", 7.6, QFont.Normal, 2.4)
+
+    def _two_rows(self) -> bool:
+        """Правая подпись не влезает рядом с заголовком — уводим её второй строкой, а не накладываем."""
+        if not self.right:
+            return False
+        fm = QFontMetricsF(self._font())
+        return fm.horizontalAdvance(self.text) + fm.horizontalAdvance(self.right) + 24 > self.width()
+
+    def _relayout(self) -> None:
+        h = self.ROW * 2 - 2 if self._two_rows() else self.ROW
+        if self.height() != h:
+            self.setFixedHeight(h)
+
+    def resizeEvent(self, e):
+        self._relayout()
+        super().resizeEvent(e)
 
     def paintEvent(self, e):
         p = QPainter(self)
-        f = font("mono", 7.6, QFont.Normal, 2.4)
+        f = self._font()
         p.setFont(f)
         fm = QFontMetricsF(f)
+        top = QRectF(0, 0, self.width(), self.ROW)
         p.setPen(P.muted)
-        p.drawText(QRectF(self.rect()), Qt.AlignVCenter | Qt.AlignLeft, self.text)
+        p.drawText(top, Qt.AlignVCenter | Qt.AlignLeft, self.text)
         x0 = fm.horizontalAdvance(self.text) + 10
         x1 = self.width()
         if self.right:
             p.setPen(self.right_color or P.muted)
-            p.drawText(QRectF(self.rect()), Qt.AlignVCenter | Qt.AlignRight, self.right)
-            x1 = self.width() - fm.horizontalAdvance(self.right) - 10
+            if self._two_rows():
+                p.drawText(QRectF(0, self.ROW - 2, self.width(), self.ROW), Qt.AlignVCenter | Qt.AlignLeft, self.right)
+            else:
+                p.drawText(top, Qt.AlignVCenter | Qt.AlignRight, self.right)
+                x1 = self.width() - fm.horizontalAdvance(self.right) - 10
         p.setPen(QPen(P.line, 1))
-        p.drawLine(QPointF(x0, self.height() / 2 + 0.5), QPointF(x1, self.height() / 2 + 0.5))
+        p.drawLine(QPointF(x0, self.ROW / 2 + 0.5), QPointF(x1, self.ROW / 2 + 0.5))
 
 
 class Switch(QAbstractButton):
@@ -948,6 +975,32 @@ class SettingRow(HoverMixin, QWidget):
         if self._hover > 0.01:
             p = QPainter(self)
             p.fillRect(QRectF(self.rect()).adjusted(1, 0, -1, 0), alpha(P.panel_hi, int(255 * self._hover)))
+
+
+class Banner(QWidget):
+    """Плашка над страницами: рамка и полоса цвета важности, внутри адаптивная строка с кнопками."""
+
+    def __init__(self, title: str, hint: str, *buttons: QWidget, danger: bool = False):
+        super().__init__()
+        self.danger = danger
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 1, 1, 1)
+        self.row = SettingRow(title, hint, *buttons)
+        self.row.title.setFont(font("display", 10.5, QFont.DemiBold))
+        if danger:
+            self.row.title.setStyleSheet(f"color: {P.red_soft.name()}; background: transparent;")
+        lay.addWidget(self.row)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = chamfer(r, 10)
+        acc = P.red if self.danger else P.accent
+        p.fillPath(path, mix(P.panel, acc, 0.10 if self.danger else 0.03))
+        p.setPen(QPen(alpha(acc, 190) if self.danger else P.line_hi, 1))
+        p.drawPath(path)
+        p.fillRect(QRectF(r.left(), r.top() + 10, 3, r.height() - 10), acc)
 
 
 class ValueLabel(QLabel):
