@@ -1,11 +1,12 @@
 """Обновления через GitHub Releases: проверка, скачивание с проверкой SHA-256, подмена exe и перезапуск."""
+import ctypes
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 import guard
+import netio
 
 REPO = "nau4nayarota-oss/claude-guard"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -44,7 +46,7 @@ def _ver(s: str) -> tuple:
 def _get_json(url: str, current: str, timeout: float) -> dict:
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                "User-Agent": f"ClaudeGuard/{current}"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with netio.urlopen(req, timeout) as r:
         return json.load(r)
 
 
@@ -118,7 +120,7 @@ def download(info: UpdateInfo, progress: Callable[[int, int], None]) -> Path:
     req = urllib.request.Request(info.download, headers={"User-Agent": f"ClaudeGuard/{guard.__version__}"})
     h = hashlib.sha256()
     done = 0
-    with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+    with netio.urlopen(req, 30) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or info.size or 0)
         while chunk := r.read(256 * 1024):
             f.write(chunk)
@@ -131,15 +133,41 @@ def download(info: UpdateInfo, progress: Callable[[int, int], None]) -> Path:
     return tmp
 
 
-def install_and_restart(new_exe: Path) -> None:
-    """Windows не даёт перезаписать запущенный exe, но даёт переименовать: старый уходит в .old-*, новый — на его место."""
+def prev_exe() -> Path:
+    """Прошлая версия, сохранённая при обновлении, — для отката."""
     cur = Path(sys.executable)
-    old = cur.with_name(f"{cur.stem}.old-{int(time.time())}.exe")
-    os.replace(cur, old)
+    return cur.with_name(f"{cur.stem}.prev.exe")
+
+
+def file_version(path: Path) -> str:
+    """Версия из ресурса exe (FileVersion), например 1.3.8; пусто, если не прочитать."""
+    ver = ctypes.WinDLL("version")
+    ver.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+    ver.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    ver.VerQueryValueW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p),
+                                   ctypes.POINTER(ctypes.c_uint)]
+    size = ver.GetFileVersionInfoSizeW(str(path), None)
+    if not size:
+        return ""
+    buf = ctypes.create_string_buffer(size)
+    ptr, n = ctypes.c_void_p(), ctypes.c_uint()
+    if not ver.GetFileVersionInfoW(str(path), 0, size, buf) or \
+            not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(n)) or n.value < 52:
+        return ""
+    ms, ls = ctypes.cast(ptr.value + 8, ctypes.POINTER(ctypes.c_uint32 * 2)).contents  # VS_FIXEDFILEINFO.dwFileVersion*
+    return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}"
+
+
+def install_and_restart(new_exe: Path) -> None:
+    """Windows не даёт перезаписать запущенный exe, но даёт переименовать: текущий уходит в .prev.exe
+    (из него потом можно откатиться), новый — на его место."""
+    cur = Path(sys.executable)
+    prev = prev_exe()
+    os.replace(cur, prev)
     try:
         os.replace(new_exe, cur)
     except OSError:
-        os.replace(old, cur)
+        os.replace(prev, cur)
         raise
     # без сброса служебных переменных PyInstaller новая копия решит, что она «ребёнок» этой, и станет
     # работать из нашей _MEI-папки, которую наш загрузчик удалит при выходе (так падала 1.3.0)
@@ -148,6 +176,14 @@ def install_and_restart(new_exe: Path) -> None:
     # процесс уже с правами админа — дочерний наследует их, UAC не появится
     subprocess.Popen([str(cur), "--after-update", str(os.getpid()), "--clean"], cwd=str(cur.parent), env=env,
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def rollback() -> None:
+    """Откат на сохранённую прошлую версию тем же путём, что обновление: текущая станет «прошлой»,
+    так что вернуться вперёд тоже можно."""
+    tmp = Path(sys.executable).with_name(Path(sys.executable).stem + ".download")
+    shutil.copy2(prev_exe(), tmp)
+    install_and_restart(tmp)
 
 
 def cleanup_old() -> None:

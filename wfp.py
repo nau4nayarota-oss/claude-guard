@@ -26,6 +26,9 @@ COND_PROTOCOL = uuid.UUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
 LAN_V4 = [ipaddress.IPv4Network(n) for n in
           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32")]
 LAN_V6 = [ipaddress.IPv6Network(n) for n in ("fe80::/10", "fc00::/7", "ff00::/8")]
+# Входящие адреса Anthropic (api.anthropic.com): https://docs.anthropic.com/en/api/ip-addresses
+ANTHROPIC_V4 = [ipaddress.IPv4Network("160.79.104.0/23")]
+ANTHROPIC_V6 = [ipaddress.IPv6Network("2607:6bc0::/48")]
 IPPROTO_UDP = 17
 
 # Свой сублейер — по нему находим и чистим только наши фильтры
@@ -144,6 +147,55 @@ class SESSION(ctypes.Structure):
     ]
 
 
+# --- журнал отброшенных соединений (net events) ---
+NE_TYPE_CLASSIFY_DROP = 3
+NE_FLAG_IP_PROTOCOL, NE_FLAG_REMOTE_ADDR, NE_FLAG_REMOTE_PORT, NE_FLAG_APP_ID = 0x1, 0x4, 0x10, 0x20
+OPT_COLLECT_NET_EVENTS = 0
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
+
+    @classmethod
+    def of(cls, v: int) -> "FILETIME":
+        return cls(v & 0xFFFFFFFF, v >> 32)
+
+    def value(self) -> int:
+        return self.hi << 32 | self.lo
+
+
+class _Addr(ctypes.Union):
+    _fields_ = [("v4", ctypes.c_uint32), ("v6", ctypes.c_ubyte * 16)]
+
+
+class NE_HEADER0(ctypes.Structure):
+    _fields_ = [("timeStamp", FILETIME), ("flags", ctypes.c_uint32), ("ipVersion", ctypes.c_int),
+                ("ipProtocol", ctypes.c_uint8), ("localAddr", _Addr), ("remoteAddr", _Addr),
+                ("localPort", ctypes.c_uint16), ("remotePort", ctypes.c_uint16), ("scopeId", ctypes.c_uint32),
+                ("appId", BLOB), ("userId", ctypes.c_void_p)]
+
+
+class NE_DROP0(ctypes.Structure):
+    _fields_ = [("filterId", ctypes.c_uint64), ("layerId", ctypes.c_uint16)]
+
+
+class NET_EVENT0(ctypes.Structure):
+    _fields_ = [("header", NE_HEADER0), ("type", ctypes.c_int), ("detail", ctypes.c_void_p)]
+
+
+class NE_TEMPLATE0(ctypes.Structure):
+    _fields_ = [("startTime", FILETIME), ("endTime", FILETIME), ("numFilterConditions", ctypes.c_uint32),
+                ("filterCondition", ctypes.c_void_p)]
+
+
+@dataclass(frozen=True)
+class Drop:
+    time: int      # FILETIME
+    app: str       # имя exe
+    remote: str    # ip:port
+    filter: str    # имя нашего фильтра
+
+
 _H = wt.HANDLE
 _fwp.FwpmEngineOpen0.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(SESSION), ctypes.POINTER(_H)]
 _fwp.FwpmEngineClose0.argtypes = [_H]
@@ -159,6 +211,16 @@ _fwp.FwpmFilterEnum0.argtypes = [_H, _H, ctypes.c_uint32, ctypes.POINTER(ctypes.
 _fwp.FwpmFilterDestroyEnumHandle0.argtypes = [_H, _H]
 _fwp.FwpmFreeMemory0.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 _fwp.FwpmGetAppIdFromFileName0.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.POINTER(BLOB))]
+_fwp.FwpmNetEventCreateEnumHandle0.argtypes = [_H, ctypes.POINTER(NE_TEMPLATE0), ctypes.POINTER(_H)]
+_fwp.FwpmNetEventEnum0.argtypes = [_H, _H, ctypes.c_uint32, ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(NET_EVENT0))),
+                                   ctypes.POINTER(ctypes.c_uint32)]
+_fwp.FwpmNetEventDestroyEnumHandle0.argtypes = [_H, _H]
+_fwp.FwpmEngineGetOption0.argtypes = [_H, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(VALUE))]
+_fwp.FwpmEngineSetOption0.argtypes = [_H, ctypes.c_int, ctypes.POINTER(VALUE)]
+_k32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(FILETIME)]
+for _f in ("FwpmNetEventCreateEnumHandle0", "FwpmNetEventEnum0", "FwpmNetEventDestroyEnumHandle0",
+           "FwpmEngineGetOption0", "FwpmEngineSetOption0"):
+    getattr(_fwp, _f).restype = ctypes.c_uint32
 for _f in ("FwpmEngineOpen0", "FwpmEngineClose0", "FwpmTransactionBegin0", "FwpmTransactionCommit0",
            "FwpmTransactionAbort0", "FwpmSubLayerAdd0", "FwpmSubLayerDeleteByKey0", "FwpmFilterAdd0",
            "FwpmFilterDeleteById0", "FwpmFilterCreateEnumHandle0", "FwpmFilterEnum0",
@@ -174,6 +236,12 @@ class Target:
     """path — полный путь к exe (prefix=False) или начало пути каталога (prefix=True)."""
     path: str
     prefix: bool = False
+
+
+def filetime_now() -> int:
+    ft = FILETIME()
+    _k32.GetSystemTimeAsFileTime(ctypes.byref(ft))
+    return ft.value()
 
 
 def nt_path(dos_path: str) -> str:
@@ -332,15 +400,74 @@ class Engine:
             _fwp.FwpmFilterDestroyEnumHandle0(self.h, eh)
         return res
 
+    def ensure_net_events(self) -> bool:
+        """Сбор журнала отброшенных соединений обычно включён; если выключен — включаем (настройка BFE)."""
+        pv = ctypes.POINTER(VALUE)()
+        if _fwp.FwpmEngineGetOption0(self.h, OPT_COLLECT_NET_EVENTS, ctypes.byref(pv)) == 0 and pv:
+            on = pv.contents.v.u32 != 0
+            _fwp.FwpmFreeMemory0(ctypes.cast(ctypes.byref(pv), ctypes.POINTER(ctypes.c_void_p)))
+            if on:
+                return True
+        v = VALUE()
+        v.type = FWP_UINT32
+        v.v.u32 = 1
+        return _fwp.FwpmEngineSetOption0(self.h, OPT_COLLECT_NET_EVENTS, ctypes.byref(v)) == 0
+
+    def drops_since(self, since: int, ours: dict[int, str]) -> list[Drop]:
+        """Соединения, отброшенные нашими фильтрами после момента since (FILETIME)."""
+        tpl = NE_TEMPLATE0(FILETIME.of(since + 1), FILETIME.of(filetime_now() + 10_000_000), 0, None)
+        eh = _H()
+        _check(_fwp.FwpmNetEventCreateEnumHandle0(self.h, ctypes.byref(tpl), ctypes.byref(eh)),
+               "FwpmNetEventCreateEnumHandle0")
+        out: list[Drop] = []
+        try:
+            while True:
+                entries = ctypes.POINTER(ctypes.POINTER(NET_EVENT0))()
+                n = ctypes.c_uint32()
+                _check(_fwp.FwpmNetEventEnum0(self.h, eh, 1024, ctypes.byref(entries), ctypes.byref(n)),
+                       "FwpmNetEventEnum0")
+                try:
+                    for i in range(n.value):
+                        ev = entries[i].contents
+                        if ev.type != NE_TYPE_CLASSIFY_DROP or not ev.detail:
+                            continue
+                        fid = ctypes.cast(ev.detail, ctypes.POINTER(NE_DROP0)).contents.filterId
+                        if fid not in ours:
+                            continue
+                        h = ev.header
+                        app = "?"
+                        if h.flags & NE_FLAG_APP_ID and h.appId.data and h.appId.size:
+                            raw = ctypes.string_at(h.appId.data, h.appId.size).decode("utf-16-le", "replace")
+                            app = raw.rstrip("\0").rsplit("\\", 1)[-1]
+                        remote = ""
+                        if h.flags & NE_FLAG_REMOTE_ADDR:
+                            ip = ipaddress.IPv4Address(h.remoteAddr.v4) if h.ipVersion == 0 \
+                                else ipaddress.IPv6Address(bytes(h.remoteAddr.v6))
+                            remote = f"{ip}:{h.remotePort}" if h.flags & NE_FLAG_REMOTE_PORT else str(ip)
+                        out.append(Drop(h.timeStamp.value(), app, remote, ours[fid]))
+                finally:
+                    if entries:
+                        _fwp.FwpmFreeMemory0(ctypes.cast(ctypes.byref(entries), ctypes.POINTER(ctypes.c_void_p)))
+                if n.value < 1024:
+                    break
+        finally:
+            _fwp.FwpmNetEventDestroyEnumHandle0(self.h, eh)
+        return out
+
     # --- высокоуровневое ---
 
     def apply(self, targets: list[Target], tun_ips: list[str], system: bool = False,
-              allow_apps: list[Target] = (), allow_lan: bool = True) -> int:
+              allow_apps: list[Target] = (), allow_lan: bool = True, anthropic: bool = True) -> int:
         """Атомарно заменяет все наши фильтры на новый набор. Возвращает число фильтров.
 
         system=False — блокируются только targets (exe Claude).
         system=True  — блокируется весь исходящий трафик ПК, кроме TUN, loopback, allow_apps (VPN-клиент,
                        которому нужен прямой выход к серверу), DHCP и, если allow_lan, локальной сети.
+        anthropic    — к адресам Anthropic любая программа ходит только с адреса TUN. Вес 14: выше
+                       разрешения VPN-клиенту (13), поэтому и сам xray по правилу «direct» туда не выйдет.
+
+        Веса внутри нашего сублейера: побеждает самый тяжёлый подходящий фильтр.
+        15 — TUN, loopback, DHCP, LAN; 14 — блок Anthropic; 13 — VPN-клиент; 1 — блок программ и «весь ПК».
         """
         v4 = [ipaddress.IPv4Address(a) for a in tun_ips if ipaddress.ip_address(a).version == 4]
         v6 = [ipaddress.IPv6Address(a) for a in tun_ips
@@ -367,9 +494,14 @@ class Engine:
                         else [self._cond_v6(COND_LOCAL_ADDR, a) for a in tun]
                     self._add_filter(f"ClaudeGuard permit tun {tag}", layer, ACTION_PERMIT, 15, conds)
                     count += 1
+                if anthropic:
+                    nets = ANTHROPIC_V4 if tag == "v4" else ANTHROPIC_V6
+                    self._add_filter(f"ClaudeGuard block anthropic {tag}", layer, ACTION_BLOCK, 14,
+                                     [self._cond_net(COND_REMOTE_ADDR, n) for n in nets])
+                    count += 1
                 if system:
                     if allow_blobs:  # одинаковое поле в нескольких условиях = ИЛИ
-                        self._add_filter(f"ClaudeGuard permit vpn-client {tag}", layer, ACTION_PERMIT, 15,
+                        self._add_filter(f"ClaudeGuard permit vpn-client {tag}", layer, ACTION_PERMIT, 13,
                                          [self._cond_blob(COND_APP_ID, MATCH_EQUAL, b) for b in allow_blobs])
                         count += 1
                     # без DHCP адрес на физическом адаптере протухнет, и VPN не сможет переподключиться

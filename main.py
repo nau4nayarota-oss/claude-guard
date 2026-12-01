@@ -27,11 +27,41 @@ def _relaunch_as_admin() -> None:
     ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(Path(__file__).parent), 1)
 
 
+def _uninstall() -> int:
+    """ClaudeGuard.exe --uninstall: снять фильтры и автозапуск, удалить данные — даже если окно не открывается."""
+    import shutil
+
+    import psutil
+
+    import guard
+    me = os.path.normcase(os.path.abspath(sys.executable))
+    name = os.path.basename(me) if getattr(sys, "frozen", False) else "claudeguard.exe"
+    for p in psutil.process_iter(["exe", "name"]):  # запущенная копия вернула бы фильтры проверкой целостности
+        try:
+            exe = os.path.normcase(p.info["exe"] or "")
+            if p.pid != os.getpid() and (exe == me or (p.info["name"] or "").lower() == name):
+                p.kill()
+        except psutil.Error:
+            pass
+    try:
+        n = guard.uninstall()
+        text = f"Claude Guard удалён: снято фильтров WFP — {n}, автозапуск убран, данные стёрты.\n" \
+               f"Сам exe можно удалить вручную."
+    except OSError as e:
+        text = f"Не удалось снять фильтры WFP: {e}"
+    shutil.rmtree(guard.APP_DIR, ignore_errors=True)
+    ctypes.windll.user32.MessageBoxW(None, text, "Claude Guard", 0x40)
+    return 0
+
+
 def main() -> int:
     # WFP-фильтры может менять только админ
     if not ctypes.windll.shell32.IsUserAnAdmin():
         _relaunch_as_admin()
         return 0
+
+    if "--uninstall" in sys.argv:
+        return _uninstall()
 
     if "--after-update" in sys.argv:
         # после самообновления старая копия ещё закрывается и держит мьютекс — ждём её выхода

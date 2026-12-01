@@ -15,11 +15,13 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.3.8"
+__version__ = "1.4.0"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
 MODE_CLAUDE, MODE_SYSTEM = "claude", "system"
+KILL_DELAY_S = 3.0  # короткий обрыв при переподключении VPN — не повод закрывать программы
+RESTART_DELAY_S = 30.0  # столько ждём, что VPN-клиент переподключится сам, прежде чем перезапустить его
 log = logging.getLogger("guard")
 
 
@@ -52,6 +54,14 @@ class Snapshot:
     # состояние пресетов для страницы «Программы»: id, name, enabled, found, running
     presets: list = field(default_factory=list)
     tun_adapter: str = ""  # выбранный вручную VPN-адаптер, пусто — авто
+    kill_on_drop: bool = False
+    closed: list = field(default_factory=list)  # имена exe, закрытых на этом тике из-за падения VPN
+    attempts: int = 0  # соединений, отброшенных нашими фильтрами с прошлого тика
+    protect_children: bool = False
+    children_free: list = field(default_factory=list)  # exe дочерних процессов без защиты
+    leaks: dict = field(default_factory=dict)  # detect.leak_report()
+    restart_vpn: bool = False
+    guard_anthropic: bool = True
 
 
 @dataclass
@@ -76,6 +86,15 @@ class Config:
     versions_updated: str = ""
     # VPN-адаптер, выбранный вручную в настройках; пусто — ищем сами по имени и описанию
     tun_adapter: str = ""
+    # закрывать программы под защитой, если VPN не вернулся за KILL_DELAY_S
+    kill_on_drop: bool = False
+    # к адресам Anthropic — только через VPN для всех программ, включая сам VPN-клиент
+    guard_anthropic: bool = True
+    # брать под защиту exe, которые запускают программы под защитой (MCP-серверы, node, python, git)
+    protect_children: bool = False
+    child_paths: list[str] = field(default_factory=list)
+    # перезапускать окно VPN-клиента, если VPN не вернулся за RESTART_DELAY_S
+    restart_vpn: bool = False
     # намерение пользователя: если фильтры кто-то снял, при включённой защите их надо вернуть.
     # None — старый конфиг без поля, берём фактическое состояние WFP
     enabled: bool | None = None
@@ -106,6 +125,14 @@ class Guard:
         self.paths: dict[str, str] = {}
         self._applied: tuple | None = None
         self._via_vpn: bool | None = None
+        self._down_since: float | None = None  # когда упал VPN, который до этого был
+        self._ours: dict[int, str] = {}  # id наших фильтров -> имя: по ним узнаём свои отбросы в журнале WFP
+        self._ne_since = wfp.filetime_now()
+        self._ne_ok: bool | None = None
+        self._children_free: list[str] = []
+        self._drop_at: float | None = None  # момент падения — для перезапуска клиента (_down_since сбрасывает закрытие)
+        self._restarted = False
+        self._leaks: dict = {}
         self._filters = 0
         self._ticks = 0
         self._groups: list = []
@@ -179,6 +206,34 @@ class Guard:
         what = "Своя программа" if which == "custom_paths" else "VPN-клиент"
         log.info("%s %s: %s", what, "добавлена" if add else "удалена", path)
 
+    def set_restart_vpn(self, on: bool) -> None:
+        self.cfg.restart_vpn = on
+        self.cfg.save()
+        log.info("Перезапуск VPN-клиента при падении: %s", "включён" if on else "выключен")
+
+    def set_protect_children(self, on: bool) -> None:
+        self.cfg.protect_children = on
+        self.cfg.save()
+        self._ticks = 0  # пересканировать детей на этом же тике
+        log.info("Дочерние процессы под защитой: %s", "включено" if on else "выключено")
+
+    def set_smhnr(self, disable: bool) -> None:
+        detect.set_smhnr_disabled(disable)
+        # политика DNS-клиента подхватывается при обновлении групповой политики
+        subprocess.Popen(["gpupdate", "/target:computer"], creationflags=subprocess.CREATE_NO_WINDOW)
+        self._leaks = detect.leak_report()
+        log.info("Параллельные DNS-запросы во все адаптеры: %s", "выключены" if disable else "по умолчанию Windows")
+
+    def set_guard_anthropic(self, on: bool) -> None:
+        self.cfg.guard_anthropic = on
+        self.cfg.save()
+        log.info("Адреса Anthropic только через VPN: %s", "включено" if on else "выключено")
+
+    def set_kill_on_drop(self, on: bool) -> None:
+        self.cfg.kill_on_drop = on
+        self.cfg.save()
+        log.info("Закрытие программ при падении VPN: %s", "включено" if on else "выключено")
+
     def set_tun_adapter(self, name: str) -> None:
         if name == self.cfg.tun_adapter:
             return
@@ -191,6 +246,16 @@ class Guard:
         self.cfg.save()
         name = apps.PRESET_BY_ID[pid].name if pid in apps.PRESET_BY_ID else pid
         log.info("Пресет %s: %s", name, "под защитой" if on else "снят с защиты")
+
+    def uninstall(self) -> int:
+        """Защита выключается насовсем: иначе проверка целостности вернула бы фильтры."""
+        self.enabled = False
+        self._applied = None
+        self._filters = 0
+        self.cfg.enabled = False
+        n = uninstall(self._eng())
+        self._reset_engine()
+        return n
 
     def drop_all_filters(self) -> None:
         def go():
@@ -213,12 +278,14 @@ class Guard:
             # без разрешённого VPN-клиента «весь ПК» отрежет и сам VPN — остаёмся на «только выбранные программы»
             self.warning = "no_vpn_client"
             system = False
-        key = (tuple(sorted(self.paths)), tuple(self.cfg.tun_ips), system, self.cfg.allow_lan, tuple(vpn_apps))
+        key = (tuple(sorted(self.paths)), tuple(self.cfg.tun_ips), system, self.cfg.allow_lan, tuple(vpn_apps),
+               self.cfg.guard_anthropic)
         if key == self._applied:
             return
         targets = [wfp.Target(p) for p in self.paths.values()]
         n = self._eng().apply(targets, self.cfg.tun_ips, system=system,
-                              allow_apps=[wfp.Target(p) for p in vpn_apps], allow_lan=self.cfg.allow_lan)
+                              allow_apps=[wfp.Target(p) for p in vpn_apps], allow_lan=self.cfg.allow_lan,
+                              anthropic=self.cfg.guard_anthropic)
         self._applied = key
         self._filters = n
         self._system_active = system
@@ -226,14 +293,41 @@ class Guard:
                  "весь ПК" if system else "выбранные программы", len(targets), ", ".join(self.cfg.tun_ips) or "нет")
 
     def _verify_and_sync(self) -> None:
-        # раз в 5 с сверяемся с WFP: фильтры могли снять снаружи (другая программа, сброс WFP),
-        # а без проверки окно продолжало бы показывать «защищено»
-        if self._applied is not None and self._ticks % 5 == 0:
-            n = len(self._eng().our_filters())
+        # каждую секунду сверяемся с WFP: фильтры могли снять снаружи (другая программа, сброс WFP).
+        # Раньше раз в 5 с — это до 5 с без защиты, если снять их, пока VPN лежит
+        if self._applied is not None:
+            ours = self._eng().our_filters()
+            self._ours = dict(ours)
+            n = len(ours)
             if n != self._filters:
                 log.warning("Фильтры WFP пропали (%d из %d) — восстанавливаю", n, self._filters)
                 self._applied = None
         self._sync()
+
+    def _collect_drops(self) -> int:
+        """Раз в 5 с: что наши фильтры отбросили — в журнал одной строкой по программам."""
+        if not self._ours or self._ticks % 5:
+            return 0
+        eng = self._eng()
+        if self._ne_ok is None:
+            self._ne_ok = eng.ensure_net_events()
+            if not self._ne_ok:
+                log.warning("Журнал WFP недоступен — заблокированные попытки не считаю")
+        if not self._ne_ok:
+            return 0
+        drops = eng.drops_since(self._ne_since, self._ours)
+        if not drops:
+            return 0
+        self._ne_since = max(d.time for d in drops)
+        by_app: dict[str, list] = {}
+        for d in drops:
+            by_app.setdefault(d.app, []).append(d.remote)
+        parts = []
+        for app, rem in sorted(by_app.items(), key=lambda kv: -len(kv[1])):
+            top = max(set(rem), key=rem.count)
+            parts.append(f"{app} ×{len(rem)}" + (f" ({top})" if top else ""))
+        log.warning("Заблокировано: %s", ", ".join(parts))
+        return len(drops)
 
     def _track_versions(self, paths) -> None:
         v = detect.claude_versions(paths)
@@ -257,6 +351,10 @@ class Guard:
                 log.info("VPN вернулся: маршрут через %s", net.route_src)
             else:
                 log.warning("VPN упал: маршрут %s", f"напрямую через {net.route_src}" if net.route_src else "отсутствует")
+                self._down_since = self._drop_at = time.monotonic()
+                self._restarted = False
+        if net.via_vpn:
+            self._down_since = self._drop_at = None
         self._via_vpn = net.via_vpn
         if net.tun_ips and net.tun_ips != self.cfg.tun_ips:
             log.info("Адрес TUN %s: %s", net.tun_name, ", ".join(net.tun_ips))
@@ -307,6 +405,24 @@ class Guard:
                              "running": sum(1 for k in found if k in running)})
             if on and found:
                 groups.append((pr.id, pr.name, found))
+        if self._ticks % 5 == 0:  # дерево процессов дорогое — раз в 5 с
+            parents = [p for _, _, g in groups for p in g.values()]
+            kids = [p for p in detect.descendants(parents) if apps.protectable(p, vpn_set)]
+            known = detect.dedup(self.cfg.child_paths)
+            if self.cfg.protect_children:
+                new = [p for k, p in detect.dedup(kids).items() if k not in known]
+                if new:
+                    self.cfg.child_paths = sorted(known.values()) + sorted(new)
+                    self.cfg.save()
+                    log.info("Дочерний процесс под защитой: %s", ", ".join(sorted(new)))
+            self._children_free = sorted({os.path.basename(p) for p in kids} if not self.cfg.protect_children
+                                         else set())
+            self._leaks = detect.leak_report()
+        if self.cfg.protect_children:
+            kids_on = {k: v for k, v in detect.dedup(self.cfg.child_paths).items()
+                       if os.path.isfile(v) and apps.protectable(v, vpn_set)}
+            if kids_on:
+                groups.append(("children", "children", kids_on))
         for key, exes in custom.items():
             exes = {k: v for k, v in exes.items() if apps.protectable(v, vpn_set)}
             if exes:
@@ -328,9 +444,33 @@ class Guard:
         self._statuses = statuses
         self._track_versions(installed.values())
 
+        closed: list[str] = []
+        if (self.cfg.kill_on_drop and self._down_since is not None
+                and time.monotonic() - self._down_since >= KILL_DELAY_S):
+            self._down_since = None  # один раз на падение: запущенное заново вручную не трогаем
+            closed = detect.kill_exes(paths.values())
+            if closed:
+                counts: dict[str, int] = {}
+                for n in closed:
+                    counts[n] = counts.get(n, 0) + 1
+                log.warning("Закрыто при падении VPN: %s", ", ".join(f"{n} ×{c}" for n, c in sorted(counts.items())))
+
+        if (self.cfg.restart_vpn and self._drop_at is not None and not self._restarted
+                and time.monotonic() - self._drop_at >= RESTART_DELAY_S):
+            self._restarted = True  # один раз на падение: если не помогло, дальше решает человек
+            done = detect.restart_vpn_gui()
+            log.warning("VPN не вернулся за %d с — перезапуск VPN-клиента: %s", RESTART_DELAY_S,
+                        ", ".join(done) if done else "запущенный клиент не найден")
+
         self._ticks += 1
+        attempts = 0
         if self.enabled:
             self._wfp_call(self._verify_and_sync)
+            try:
+                attempts = self._collect_drops()
+            except (OSError, wfp.WfpError) as e:  # журнал — не защита: ошибка тут не трогает фильтры
+                self._ne_ok = False
+                log.warning("Журнал WFP: %s", e)
 
         if self.enabled:
             state = State.ONLINE if net.via_vpn else State.BLOCKED
@@ -341,7 +481,10 @@ class Guard:
                         self._system_active and self.enabled, self.cfg.allow_lan, list(self.cfg.custom_paths),
                         list(self.cfg.vpn_apps), dict(self.cfg.versions), self.cfg.versions_updated,
                         self._filters if self.enabled else 0, list(self._groups), list(self._statuses),
-                        self.cfg.tun_adapter)
+                        tun_adapter=self.cfg.tun_adapter, kill_on_drop=self.cfg.kill_on_drop, closed=closed,
+                        attempts=attempts, protect_children=self.cfg.protect_children,
+                        children_free=list(self._children_free), leaks=dict(self._leaks),
+                        restart_vpn=self.cfg.restart_vpn, guard_anthropic=self.cfg.guard_anthropic)
 
 
 # --- автозапуск через планировщик: обычный Run-ключ не умеет стартовать с правами админа без UAC ---
@@ -357,6 +500,22 @@ def _launch_cmd() -> tuple[str, str, str]:
 
 def _schtasks(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["schtasks", *args], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def uninstall(engine: "wfp.Engine | None" = None) -> int:
+    """Снимает все наши фильтры WFP и автозапуск. Папку с данными удаляет вызывающий:
+    пока программа жива, её лог открыт."""
+    own = engine is None
+    e = engine or wfp.Engine()
+    try:
+        n = e.remove_all()
+    finally:
+        if own:
+            e.close()
+    if autostart_enabled():
+        set_autostart(False)
+    log.info("Удаление: снято фильтров %d, автозапуск убран", n)
+    return n
 
 
 def autostart_enabled() -> bool:

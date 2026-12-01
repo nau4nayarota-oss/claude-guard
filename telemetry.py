@@ -4,6 +4,7 @@ import json
 import urllib.request
 
 import guard
+import netio
 
 URL = "https://claude-guard-stats.claude-guard-stats.workers.dev/ping"
 
@@ -14,7 +15,7 @@ def ping(install_id: str, timeout: float = 10) -> bool:
                                  headers={"Content-Type": "application/json",
                                           "User-Agent": f"ClaudeGuard/{guard.__version__}"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with netio.urlopen(req, timeout) as r:
             return r.status in (200, 204)
     except (OSError, ValueError):
         return False

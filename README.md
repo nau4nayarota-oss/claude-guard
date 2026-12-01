@@ -57,6 +57,12 @@ flowchart LR
 ## ✨ Возможности
 
 - 🛡 **Два режима**: блокировать без VPN **только выбранные программы** или **весь компьютер** (пропускается только VPN-клиент, DHCP и, по желанию, локальная сеть)
+- 🎯 **Адреса Anthropic — только через VPN** для любой программы: скрипты, MCP-серверы, `node`, даже сам VPN-клиент по правилу `direct` не достучатся до `api.anthropic.com` с реального IP
+- 👪 **Дочерние процессы**: по желанию под защиту берутся `node`, `python`, `git`, MCP-серверы, которые запускает Claude
+- 🔎 **Проверка утечек**: какую страну и IP видит claude.ai (запрос через VPN), DNS роутера мимо VPN — с кнопкой «Исправить», IPv6 мимо VPN, незащищённые дочерние процессы
+- 🧱 **Журнал заблокированных попыток** из WFP: «claude.exe → 160.79.104.10:443 ×3» и счётчик в статистике; проверка целостности фильтров каждую секунду
+- ⏹ По желанию: **закрывать программы**, если VPN не вернулся за 3 с; **перезапускать VPN-клиент**, если не вернулся за 30 с
+- 📨 **Telegram**: уведомления о падении и возврате VPN через своего бота; **горячая клавиша** Ctrl+Alt+G
 - 🧩 **Не только Claude**: готовые пресеты **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Яндекс Браузер** — тумблером; любые свои папки и exe
 - 📡 **Поиск программ**: «В сети сейчас» — процессы с открытыми интернет-соединениями, «Установленные» — из реестра и Microsoft Store; защитить можно в один клик. VPN-клиент и системные файлы защитить нельзя — чтобы VPN не отрезал сам себя
 - 🔍 **Автопоиск** всех exe Claude: Desktop (MSIX, все версии), Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, `chrome-native-host`
@@ -65,7 +71,9 @@ flowchart LR
 - 📜 **Журнал** с фильтрами: VPN / WFP / EXE / ошибки — видно, падал ли VPN на самом деле
 - 🧾 **Версии Claude** и время последнего обновления
 - 🔔 Уведомления в трее, автозапуск через планировщик (без UAC), сворачивание в трей
-- ⬆️ **Автообновление** через GitHub Releases: автопроверка при запуске и раз в 6 часов, пуш в трее и «что нового» прямо в окне. Кнопка **«Обновить»** скачивает exe, сверяет SHA-256 с релизом, подменяет себя и перезапускается — фильтры WFP всё это время на месте
+- ⬆️ **Автообновление** через GitHub Releases: автопроверка при запуске и раз в 6 часов, пуш в трее и «что нового» прямо в окне. Кнопка **«Обновить»** скачивает exe, сверяет SHA-256 с релизом, подменяет себя и перезапускается — фильтры WFP всё это время на месте. Прошлая версия сохраняется — **откат** одной кнопкой
+- 🔒 **Свои запросы — только через VPN**: проверка обновлений, сборки и счётчик без VPN в сеть не выходят
+- 🗑 **Полное удаление**: кнопка в настройках или `ClaudeGuard.exe --uninstall` — снимает фильтры и автозапуск, стирает данные
 - 🎨 Темы **чёрная / графит / светлая**, языки **RU / EN**, полноэкранный режим (F11)
 
 ## 🖼 Скриншоты
@@ -145,8 +153,8 @@ pyinstaller --noconfirm ClaudeGuard.spec
 
 ## ⚠️ Ограничения
 
-- Под защитой процессы Claude. Программы, которые Claude Code запускает сам (`git`, `python`, `node`, MCP-серверы), идут в сеть как обычно — для них используй режим **«Весь компьютер»**.
-- Если в правилах маршрутизации VPN-клиента часть доменов идёт `direct`, клиент сам отправит их с реального IP — это вне зоны видимости фильтра. Проверь, что `anthropic.com` и `claude.ai` идут через прокси.
+- Программы, которые Claude Code запускает сам (`git`, `python`, `node`, MCP-серверы), по умолчанию идут в сеть как обычно — включи **«Защищать дочерние процессы»** или режим **«Весь компьютер»**. К адресам Anthropic они в любом случае без VPN не выйдут.
+- `claude.ai` живёт на общих адресах Cloudflare, поэтому по адресу его не закрыть. Если VPN-клиент пускает `claude.ai` напрямую (`direct`), это покажет «Проверка утечек» → «Claude видит».
 - В режиме «Только Claude» Claude не видит локальную сеть (адреса 192.168.x.x и т.п.); localhost работает.
 - Только Windows 10/11, нужны права администратора.
 
@@ -195,7 +203,11 @@ assets/      — слои монстра, иконка
 - Two modes: block **selected apps only** or the **whole computer** (VPN client, DHCP and optionally LAN stay allowed)
 - Not only Claude: one-click presets for **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Yandex Browser**, any custom folder/exe, plus search through apps that are online right now or installed
 - Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN adapter of any VPN — Happ, xray, sing-box, clash, WireGuard, AmneziaVPN, OpenVPN, Cloudflare WARP, NordVPN, Proton and more, by adapter name and description (with several VPNs, the one carrying traffic wins); or pick the adapter manually in Settings
-- Integrity check every 5 s restores filters removed by anyone else
+- **Anthropic addresses are VPN-only for every app** — scripts, MCP servers, `node`, even the VPN client via a `direct` rule can't reach `api.anthropic.com` from your real IP; optional protection of Claude's child processes
+- **Leak check**: the country and IP claude.ai sees (checked through the VPN), router DNS outside the VPN with a one-click fix, IPv6 outside the VPN, unprotected child processes
+- **Blocked-attempts journal** from WFP net events; integrity check every second restores filters removed by anyone else
+- Optional: close protected apps if the VPN isn't back in 3 s, restart the VPN client after 30 s, Telegram alerts via your own bot, Ctrl+Alt+G hotkey
+- The app's own requests (updates, build check, statistics) go through the VPN only; one-click rollback to the previous version; full uninstall from Settings or `ClaudeGuard.exe --uninstall`
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
 - Self-update via GitHub Releases: checks on start and every 6 hours, tray notification and release notes in the app; **Update** downloads the exe, verifies its SHA-256 against the release, swaps itself and restarts — WFP filters stay in place throughout
 - Black / graphite / light themes, RU / EN, full-screen mode

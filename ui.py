@@ -1,10 +1,12 @@
 """Окно и трей Claude Guard by pxn1kx: боковое меню и страницы Главная / Статистика / Логи / Настройки."""
 import ctypes
+import ctypes.wintypes
 import html
 import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +24,9 @@ import apps
 import guard
 import i18n
 import monster
+import netio
 import telemetry
+import tg
 import updates
 from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
 from i18n import tr
@@ -87,12 +91,13 @@ QTextBrowser {{ background: {c['log_bg']}; color: {c['text']}; border: 1px solid
 
 _EXE_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\\n]*\\)+([^\\\n]+?\.(?:exe|dll))", re.I)
 # метка слева от строки журнала: по началу сообщения
-_TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("VPN-адаптер", "VPN"), ("Адрес TUN", "TUN"),
+_TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("VPN-адаптер", "VPN"), ("Закрыто при падении", "-EXE"), ("Закрытие программ", "CFG"), ("Адреса Anthropic", "CFG"), ("Дочерн", "CFG"), ("Перезапуск VPN", "CFG"), ("VPN не вернулся", "VPN"), ("Telegram", "CFG"),
+         ("Горячая клавиша", "CFG"), ("Параллельные DNS", "CFG"), ("Адрес TUN", "TUN"),
          ("Защита включена", "ON"), ("Защита выключена", "OFF"), ("Все фильтры", "WFP"), ("Фильтры", "WFP"),
          ("Режим защиты", "MODE"), ("Локальная сеть", "LAN"), ("Под защитой", "EXE"), ("Новый exe", "+EXE"),
          ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Своя программа", "CFG"), ("Пресет", "CFG"),
-         ("Обновление", "UPD"), ("Сборка", "UPD"), ("Автозапуск", "SYS"), ("Старт", "SYS"))
-LOG_GROUPS = (None, {"VPN", "TUN"}, {"WFP", "ON", "OFF", "MODE", "LAN"}, {"EXE", "+EXE", "-EXE", "CFG", "UPD"}, "err")
+         ("Заблокировано", "BLK"), ("Обновление", "UPD"), ("Сборка", "UPD"), ("Автозапуск", "SYS"), ("Старт", "SYS"))
+LOG_GROUPS = (None, {"VPN", "TUN"}, {"WFP", "ON", "OFF", "MODE", "LAN", "BLK"}, {"EXE", "+EXE", "-EXE", "CFG", "UPD"}, "err")
 PAGES = ("home", "apps", "stats", "logs", "settings")
 
 
@@ -140,6 +145,8 @@ class UpdateBridge(QObject):
     failed = Signal(str)
     build = Signal(str)
     stats = Signal(str)
+    view = Signal(object)  # dict от netio.claude_view или текст ошибки
+    tg = Signal(str, str)  # (что делали, результат) — ответ Telegram на кнопки «Найти» и «Проверить»
 
 
 class GuardWorker(QObject):
@@ -169,6 +176,43 @@ class GuardWorker(QObject):
     @Slot(bool)
     def set_lan(self, on: bool) -> None:
         self.g.set_allow_lan(on)
+        self.snapshot.emit(self.g.tick())
+
+    uninstalled = Signal(object)  # число снятых фильтров или текст ошибки
+
+    @Slot()
+    def uninstall(self) -> None:
+        try:
+            self.uninstalled.emit(self.g.uninstall())
+        except OSError as e:
+            self.uninstalled.emit(str(e))
+
+    @Slot(bool)
+    def set_restart(self, on: bool) -> None:
+        self.g.set_restart_vpn(on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_children(self, on: bool) -> None:
+        self.g.set_protect_children(on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_smhnr(self, disable: bool) -> None:
+        try:
+            self.g.set_smhnr(disable)
+        except OSError as e:
+            logging.getLogger("guard").error("DNS: не удалось изменить политику: %s", e)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_anthropic(self, on: bool) -> None:
+        self.g.set_guard_anthropic(on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(bool)
+    def set_kill(self, on: bool) -> None:
+        self.g.set_kill_on_drop(on)
         self.snapshot.emit(self.g.tick())
 
     @Slot(str)
@@ -214,6 +258,7 @@ class SessionStats:
         self.rate = (0.0, 0.0)
         self.prot_since: float | None = None
         self.blocked = 0.0
+        self.attempts = 0
         self._io: tuple[int, int] | None = None
         self._last: float | None = None
         self._via: bool | None = None
@@ -222,6 +267,7 @@ class SessionStats:
         now = time.time()
         dt = now - self._last if self._last else 0.0
         self._last = now
+        self.attempts += s.attempts
         via = s.net.via_vpn
         if via and not self._via:
             self.vpn_since = now
@@ -422,7 +468,9 @@ class HomePage(Page):
         else:
             self.t_vpn.set(tr("not_found"), tr("no_tun"), P.red, P.red)
         if n.via_vpn:
-            self.t_route.set(tr("via_vpn"), f"src {n.route_src}", None, P.accent)
+            cv = win.claude_view
+            sub = f"src {n.route_src}" + (f" · Claude: {cv['loc']}" if cv and cv.get("loc") else "")
+            self.t_route.set(tr("via_vpn"), sub, None, P.accent)
         elif n.route_src:
             self.t_route.set(tr("direct"), f"src {n.route_src}", P.red, P.red)
         else:
@@ -434,7 +482,8 @@ class HomePage(Page):
 
         # плашка на программу, а не на каждый exe: у браузеров и IDE их десятки
         items = []
-        for _, name, exes in s.groups:
+        for gid, name, exes in s.groups:
+            name = tr("grp_children") if gid == "children" else name
             n_run = sum(1 for p in exes if os.path.normcase(os.path.abspath(p)) in s.running)
             items.append((f"{name} · {len(exes)}", "\n".join(exes), n_run > 0))
         items.sort(key=lambda it: (not it[2], it[0].lower()))
@@ -444,8 +493,10 @@ class HomePage(Page):
 
 
 class StatsPage(Page):
-    def __init__(self):
+    def __init__(self, win: "MainWindow"):
         super().__init__()
+        self.win = win
+        self._smhnr_off = False
         self.v.addWidget(_heading(tr("page_stats")))
         self.grid = QGridLayout()
         self.grid.setHorizontalSpacing(14)
@@ -454,9 +505,10 @@ class StatsPage(Page):
         self.vals: dict[str, ValueLabel] = {}
         self.groups = []
         for title, keys in (("c_session", ("s_started", "s_uptime")),
-                            ("c_vpn", ("s_status", "s_since", "s_drops", "s_last_drop", "s_offline")),
+                            ("c_vpn", ("s_status", "s_view", "s_since", "s_drops", "s_last_drop", "s_offline")),
                             ("c_traffic", ("s_down", "s_up", "s_now")),
-                            ("c_prot", ("s_mode", "s_enabled_since", "s_blocked", "s_filters", "s_exe"))):
+                            ("c_prot", ("s_mode", "s_enabled_since", "s_blocked", "s_attempts", "s_filters",
+                                        "s_exe"))):
             box = QWidget()
             bl = _vbox(box, 6)
             bl.addWidget(SectionLabel(tr(title)))
@@ -469,6 +521,23 @@ class StatsPage(Page):
             bl.addStretch(1)
             self.groups.append(box)
         self._cols = 0
+        self.v.addSpacing(6)
+        self.v.addWidget(SectionLabel(tr("c_leaks")))
+        lc = Card()
+        self.leak: dict[str, ValueLabel] = {}
+        for k in ("l_view", "l_anth", "l_dns", "l_ipv6", "l_children"):
+            self.leak[k] = ValueLabel()
+            if k == "l_dns":
+                self.dns_btn = SmallButton(tr("fix_btn"))
+                self.dns_btn.clicked.connect(self._dns_clicked)
+                lc.add(SettingRow(tr(k), "", self.leak[k], self.dns_btn))
+            elif k == "l_view":
+                vb = SmallButton(tr("check_btn"))
+                vb.clicked.connect(win.check_view)
+                lc.add(SettingRow(tr(k), tr("l_view_hint"), self.leak[k], vb))
+            else:
+                lc.add(SettingRow(tr(k), "", self.leak[k]))
+        self.v.addWidget(lc)
         self.v.addSpacing(6)
         self.v.addWidget(SectionLabel(tr("traffic_5m")))
         self.chart = TrafficPanel(tr("traffic"), tr("peak"), n=301, height=210)
@@ -489,9 +558,10 @@ class StatsPage(Page):
         super().resizeEvent(e)
         self._place(2 if min(self.width(), self.max_w) >= 820 else 1)
 
-    def render(self, s: Snapshot, st: SessionStats) -> None:
+    def render(self, s: Snapshot, st: SessionStats, view: dict | None = None) -> None:
         now = time.time()
         v = self.vals
+        v["s_view"].setText(f"{view['loc']} · {view['ip']}" if view and view.get("loc") else tr("view_unknown"))
         v["s_started"].setText(clock_text(st.started))
         v["s_uptime"].setText(dur_text(now - st.started))
         v["s_status"].setText(tr("s_connected") if s.net.via_vpn else tr("s_disconnected"))
@@ -507,10 +577,60 @@ class StatsPage(Page):
         v["s_mode"].setText(tr("opt_system") if s.mode == MODE_SYSTEM else tr("opt_claude"))
         v["s_enabled_since"].setText(clock_text(st.prot_since) if st.prot_since else tr("s_disabled"))
         v["s_blocked"].setText(dur_text(st.blocked))
+        self._render_leaks(s, view)
+        v["s_attempts"].setText(str(st.attempts))
+        v["s_attempts"].set_color(P.red_soft if st.attempts else None)
         v["s_filters"].setText(str(s.filters))
         run = sum(1 for p in s.paths if os.path.normcase(os.path.abspath(p)) in s.running)
         v["s_exe"].setText(f"{len(s.paths)} / {run}")
         self.chart.push(st.rate[0], st.rate[1], s.net.tun_name or tr("no_tun"))
+
+
+    def _dns_clicked(self) -> None:
+        off = self._smhnr_off
+        if QMessageBox.question(self, APP_TITLE, tr("confirm_dns_restore" if off else "confirm_dns_fix")) \
+                == QMessageBox.Yes:
+            self.win.req_smhnr.emit(not off)
+
+    def _render_leaks(self, s: Snapshot, view: dict | None) -> None:
+        L, red, ok = self.leak, P.red_soft, None
+        if view and view.get("loc"):
+            L["l_view"].setText(f"{view['loc']} · {view['ip']}")
+            L["l_view"].set_color(ok)
+        else:
+            L["l_view"].setText(tr("view_unknown"))
+            L["l_view"].set_color(P.muted)
+        prot = s.enabled and s.guard_anthropic
+        L["l_anth"].setText(tr("l_anth_ok") if prot else tr("l_anth_open"))
+        L["l_anth"].set_color(ok if prot else red)
+        lk = s.leaks or {}
+        self._smhnr_off = bool(lk.get("smhnr_off"))
+        dns = lk.get("dns") or []
+        if not dns:
+            L["l_dns"].setText(tr("l_none"))
+            L["l_dns"].set_color(ok)
+        else:
+            where = "; ".join(f"{n} → {', '.join(d[:2])}" for n, d in dns)
+            L["l_dns"].setText(where + " · " + tr("l_dns_par_off" if self._smhnr_off else "l_dns_par_on"))
+            L["l_dns"].set_color(P.muted if self._smhnr_off else red)
+        self.dns_btn.setVisible(bool(dns) or self._smhnr_off)
+        self.dns_btn.setText(tr("restore_btn") if self._smhnr_off else tr("fix_btn"))
+        v6 = lk.get("ipv6") or []
+        if not v6:
+            L["l_ipv6"].setText(tr("l_none"))
+            L["l_ipv6"].set_color(ok)
+        else:
+            L["l_ipv6"].setText(f"{v6[0][0]}: {v6[0][1]} · " + tr("l_ipv6_blocked" if s.enabled else "l_ipv6_open"))
+            L["l_ipv6"].set_color(P.muted if s.enabled else red)
+        if s.protect_children:
+            L["l_children"].setText(tr("l_children_on"))
+            L["l_children"].set_color(ok)
+        elif s.children_free:
+            L["l_children"].setText(tr("l_children_free", n=", ".join(s.children_free[:6])))
+            L["l_children"].set_color(red)
+        else:
+            L["l_children"].setText(tr("l_none"))
+            L["l_children"].set_color(ok)
 
 
 class LogsPage(Page):
@@ -704,6 +824,22 @@ class SettingsPage(Page):
         self.lan = Switch()
         self.lan.toggled.connect(win.req_lan.emit)
         g.add(SettingRow(tr("r_lan"), tr("r_lan_hint"), self.lan))
+        self.anth = Switch()
+        self.anth.toggled.connect(win.req_anthropic.emit)
+        g.add(SettingRow(tr("r_anth"), tr("r_anth_hint"), self.anth))
+        self.children = Switch()
+        self.children.toggled.connect(win.req_children.emit)
+        g.add(SettingRow(tr("r_children"), tr("r_children_hint"), self.children))
+        self.kill = Switch()
+        self.kill.toggled.connect(win.req_kill.emit)
+        g.add(SettingRow(tr("r_kill"), tr("r_kill_hint"), self.kill))
+        self.restart = Switch()
+        self.restart.toggled.connect(win.req_restart.emit)
+        g.add(SettingRow(tr("r_restart"), tr("r_restart_hint"), self.restart))
+        self.hotkey = Switch()
+        self.hotkey.set_silent(win.prefs.get("hotkey", False))
+        self.hotkey.toggled.connect(win.on_hotkey)
+        g.add(SettingRow(tr("r_hotkey"), tr("r_hotkey_hint"), self.hotkey))
         self.notify = Switch()
         self.notify.set_silent(win.prefs["notify"])
         self.notify.toggled.connect(win.on_notify)
@@ -725,6 +861,27 @@ class SettingsPage(Page):
         self.vpn.removed.connect(lambda p: win.req_list.emit("vpn_apps", p, False))
         g.add(_padded(self.vpn))
 
+        g = group("g_tg")
+        self.tg_on = Switch()
+        self.tg_on.set_silent(win.prefs.get("tg_on", False))
+        self.tg_on.toggled.connect(lambda on: win.set_pref("tg_on", on))
+        g.add(SettingRow(tr("r_tg"), tr("r_tg_hint"), self.tg_on))
+        self.tg_token = QLineEdit(win.prefs.get("tg_token", ""))
+        self.tg_token.setEchoMode(QLineEdit.Password)
+        self.tg_token.setPlaceholderText("123456:ABC…")
+        self.tg_token.setMinimumWidth(200)
+        self.tg_token.editingFinished.connect(lambda: win.set_pref("tg_token", self.tg_token.text().strip()))
+        g.add(SettingRow(tr("r_tg_token"), tr("r_tg_token_hint"), self.tg_token))
+        self.tg_chat = QLineEdit(win.prefs.get("tg_chat", ""))
+        self.tg_chat.setMinimumWidth(140)
+        self.tg_chat.editingFinished.connect(lambda: win.set_pref("tg_chat", self.tg_chat.text().strip()))
+        fb = SmallButton(tr("tg_find"))
+        fb.clicked.connect(win.tg_find)
+        g.add(SettingRow(tr("r_tg_chat"), tr("r_tg_chat_hint"), self.tg_chat, fb))
+        tb = SmallButton(tr("tg_test"))
+        tb.clicked.connect(win.tg_test)
+        g.add(SettingRow(tr("r_tg_test"), "", tb))
+
         g = group("g_ui")
         langs = Select(["Русский", "English"], i18n.LANGS.index(i18n.lang()))
         langs.changed.connect(lambda i: win.on_lang(i18n.LANGS[i]))
@@ -743,6 +900,12 @@ class SettingsPage(Page):
         g.add(SettingRow(tr("r_free"), tr("r_free_hint"), gh))
         self.v_latest = ValueLabel(tr("not_checked"))
         g.add(SettingRow(tr("r_latest"), "", self.v_latest))
+        prev = updates.prev_exe() if updates.can_self_update() else None
+        if prev is not None and prev.is_file():
+            pv = updates.file_version(prev)
+            rb = SmallButton(tr("rollback_btn"))
+            rb.clicked.connect(lambda: win.rollback(pv))
+            g.add(SettingRow(tr("r_prev"), tr("r_prev_hint", v=pv or "?"), rb))
         self.check_btn = SmallButton(tr("check_btn"))
         self.check_btn.clicked.connect(lambda: win.check_updates(manual=True))
         g.add(SettingRow(tr("r_check"), tr("r_check_hint"), self.check_btn))
@@ -796,6 +959,9 @@ class SettingsPage(Page):
         bd = SmallButton(tr("drop"), danger=True)
         bd.clicked.connect(win.on_drop)
         g.add(SettingRow(tr("r_drop"), tr("r_drop_hint"), bd))
+        bu = SmallButton(tr("uninstall_btn"), danger=True)
+        bu.clicked.connect(win.on_uninstall)
+        g.add(SettingRow(tr("r_uninstall"), tr("r_uninstall_hint"), bu))
         self.v.addStretch(1)
 
     def render_build(self, state: str | None) -> None:
@@ -835,6 +1001,14 @@ class SettingsPage(Page):
         self.mode.set_index(1 if s.mode == MODE_SYSTEM else 0)
         if self.lan.isChecked() != s.allow_lan:
             self.lan.set_silent(s.allow_lan)
+        if self.anth.isChecked() != s.guard_anthropic:
+            self.anth.set_silent(s.guard_anthropic)
+        if self.children.isChecked() != s.protect_children:
+            self.children.set_silent(s.protect_children)
+        if self.restart.isChecked() != s.restart_vpn:
+            self.restart.set_silent(s.restart_vpn)
+        if self.kill.isChecked() != s.kill_on_drop:
+            self.kill.set_silent(s.kill_on_drop)
         self.vpn.set_items([(p, True) for p in s.vpn_apps])
         ips = dict(s.net.adapters)
         names = list(ips)
@@ -889,6 +1063,12 @@ class MainWindow(QWidget):
     req_mode = Signal(str)
     req_lan = Signal(bool)
     req_adapter = Signal(str)
+    req_kill = Signal(bool)
+    req_anthropic = Signal(bool)
+    req_uninstall = Signal()
+    req_children = Signal(bool)
+    req_restart = Signal(bool)
+    req_smhnr = Signal(bool)
     req_list = Signal(str, str, bool)
     req_drop = Signal()
     req_preset = Signal(str, bool)
@@ -927,6 +1107,9 @@ class MainWindow(QWidget):
         self._upd.failed.connect(self._on_upd_failed)
         self._upd.build.connect(self._on_build)
         self._upd.stats.connect(self._on_stats)
+        self._upd.view.connect(self._on_view)
+        self.claude_view: dict | None = None
+        self._view_busy = False
         self._stats_busy = False
         self.installing = False
         self.build_state: str | None = None  # None — ещё проверяется
@@ -956,6 +1139,14 @@ class MainWindow(QWidget):
         self.req_mode.connect(self._worker.set_mode)
         self.req_lan.connect(self._worker.set_lan)
         self.req_adapter.connect(self._worker.set_adapter)
+        self.req_kill.connect(self._worker.set_kill)
+        self.req_anthropic.connect(self._worker.set_anthropic)
+        self.req_uninstall.connect(self._worker.uninstall)
+        self.req_children.connect(self._worker.set_children)
+        self.req_restart.connect(self._worker.set_restart)
+        self._upd.tg.connect(self._on_tg)
+        self.req_smhnr.connect(self._worker.set_smhnr)
+        self._worker.uninstalled.connect(self._on_uninstalled)
         self.req_list.connect(self._worker.edit_list)
         self.req_drop.connect(self._worker.drop_all)
         self.req_preset.connect(self._worker.set_preset)
@@ -977,12 +1168,17 @@ class MainWindow(QWidget):
         self._stats_timer = QTimer(self, interval=3600 * 1000, timeout=self.send_stats)
         self._stats_timer.start()
         QTimer.singleShot(30000, self.send_stats)
+        # «что видит Claude» — раз в 5 минут и сразу после возврата VPN
+        self._view_timer = QTimer(self, interval=5 * 60 * 1000, timeout=self.check_view)
+        self._view_timer.start()
+        QTimer.singleShot(6000, self.check_view)
         if "--after-update" in sys.argv:
             logging.getLogger("guard").info("Обновление установлено: v%s", guard.__version__)
             QTimer.singleShot(2500, lambda: self.tray.showMessage(APP_TITLE, tr("upd_done", v=guard.__version__),
                                                                   self.tray.icon(), 6000))
 
         self.tray.show()
+        self._apply_hotkey()
         self.setMinimumSize(560, 600)
         avail = self.screen().availableGeometry().height() if self.screen() else 1000
         self.resize(600, min(940, avail - 60))
@@ -1049,7 +1245,7 @@ class MainWindow(QWidget):
         self.stack = QStackedWidget()
         self.home = HomePage(self)
         self.appsp = AppsPage(self)
-        self.statsp = StatsPage()
+        self.statsp = StatsPage(self)
         self.logs = LogsPage(self.bridge)
         self.settings = SettingsPage(self)
         for p in (self.home, self.appsp, self.statsp, self.logs, self.settings):
@@ -1162,6 +1358,40 @@ class MainWindow(QWidget):
             return
         self.quit()  # новая копия ждёт выхода этой и забирает мьютекс; фильтры WFP всё это время на месте
 
+    def rollback(self, version: str) -> None:
+        if self.installing or QMessageBox.question(self, APP_TITLE, tr("confirm_rollback", v=version or "?")) \
+                != QMessageBox.Yes:
+            return
+        self.installing = True
+        logging.getLogger("guard").info("Обновление: откат на v%s", version or "?")
+        try:
+            updates.rollback()
+        except OSError as e:
+            self._on_upd_failed(str(e))
+            return
+        self.quit()
+
+    def on_uninstall(self) -> None:
+        if QMessageBox.question(self, APP_TITLE, tr("confirm_uninstall")) == QMessageBox.Yes:
+            self.timer.stop()  # тики вернули бы фильтры, пока воркер их снимает
+            self.req_uninstall.emit()
+
+    def _on_uninstalled(self, res: object) -> None:
+        if isinstance(res, str):
+            self.timer.start()
+            QMessageBox.critical(self, APP_TITLE, f"{tr('uninstall_failed')}\n{res}")
+            return
+        # лог открыт, а запущенный exe не удалить — чистим отдельным cmd, когда процесс уже выйдет
+        parts = [f'rmdir /s /q "{guard.APP_DIR}"']
+        if updates.can_self_update():
+            exe = Path(sys.executable)
+            parts += [f'del /f /q "{exe}"', f'del /f /q "{updates.prev_exe()}"',
+                      f'del /f /q "{exe.with_name(exe.stem + ".download")}"']
+        subprocess.Popen(["cmd", "/c", "ping -n 3 127.0.0.1 >nul & " + " & ".join(parts)],
+                         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+        QMessageBox.information(self, APP_TITLE, tr("uninstall_done", n=res))
+        self.quit()
+
     def _on_upd_failed(self, msg: str) -> None:
         self.installing = False
         logging.getLogger("guard").error("Обновление не удалось: %s", msg)
@@ -1190,6 +1420,35 @@ class MainWindow(QWidget):
                                       10000)
         elif state == updates.BUILD_OFFICIAL:
             log.info("Сборка официальная: SHA-256 совпал с релизом v%s", guard.__version__)
+
+    def check_view(self) -> None:
+        if self._view_busy:
+            return
+        self._view_busy = True
+
+        def run():
+            try:
+                res: object = netio.claude_view()
+            except (OSError, ValueError) as e:
+                res = str(e)
+            self._upd.view.emit(res)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_view(self, res: object) -> None:
+        self._view_busy = False
+        if not isinstance(res, dict) or not res.get("loc"):
+            return  # нет VPN или claude.ai не ответил — оставляем прошлый результат
+        prev = self.prefs.get("claude_loc", "")
+        self.claude_view = res
+        if res["loc"] != prev:
+            log = logging.getLogger("guard")
+            log.warning("Claude видит страну %s (IP %s)%s", res["loc"], res["ip"], f", было {prev}" if prev else "")
+            if prev:
+                self._notify(tr("tray_view", loc=res["loc"], prev=prev), True)
+            self.prefs["claude_loc"] = res["loc"]
+            save_prefs(self.prefs)
+        if self._last is not None:
+            self.render(self._last)
 
     def send_stats(self) -> None:
         today = time.strftime("%Y-%m-%d")
@@ -1347,6 +1606,77 @@ class MainWindow(QWidget):
             self._tray_url = ""  # клик по уведомлению о VPN открывает окно, а не страницу релиза
             self.tray.showMessage(APP_TITLE, text, QSystemTrayIcon.Warning if warn else self.tray.icon(),
                                   5000 if warn else 3000)
+        if self.prefs.get("tg_on") and self.prefs.get("tg_token") and self.prefs.get("tg_chat"):
+            token, chat = self.prefs["tg_token"], self.prefs["tg_chat"]
+
+            def run():
+                try:
+                    tg.send(token, chat, f"{'⚠️' if warn else '✅'} Claude Guard: {text}")
+                except (OSError, ValueError) as e:
+                    logging.getLogger("guard").warning("Telegram: %s", e)
+            threading.Thread(target=run, daemon=True).start()
+
+    def set_pref(self, key: str, value) -> None:
+        if self.prefs.get(key) != value:
+            self.prefs[key] = value
+            save_prefs(self.prefs)
+
+    def _tg_call(self, what: str, fn) -> None:
+        token = self.settings.tg_token.text().strip()
+        self.set_pref("tg_token", token)
+        if not token:
+            QMessageBox.warning(self, APP_TITLE, tr("tg_no_token"))
+            return
+
+        def run():
+            try:
+                self._upd.tg.emit(what, str(fn(token)))
+            except (OSError, ValueError) as e:
+                self._upd.tg.emit("error", str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def tg_find(self) -> None:
+        self._tg_call("find", tg.find_chat)
+
+    def tg_test(self) -> None:
+        chat = self.settings.tg_chat.text().strip()
+        self.set_pref("tg_chat", chat)
+        self._tg_call("test", lambda token: tg.send(token, chat, tr("tg_test_msg")))
+
+    def _on_tg(self, what: str, res: str) -> None:
+        if what == "find":
+            self.settings.tg_chat.setText(res)
+            self.set_pref("tg_chat", res)
+            QMessageBox.information(self, APP_TITLE, tr("tg_found", id=res))
+        elif what == "test":
+            QMessageBox.information(self, APP_TITLE, tr("tg_sent"))
+        else:
+            QMessageBox.warning(self, APP_TITLE, res)
+
+    # --- горячая клавиша: Ctrl+Alt+G из любого окна включает и выключает защиту ---
+    HOTKEY_ID = 0xC6A1
+
+    def _apply_hotkey(self) -> None:
+        user32 = ctypes.windll.user32
+        hwnd = int(self.winId())
+        user32.UnregisterHotKey(hwnd, self.HOTKEY_ID)
+        if self.prefs.get("hotkey", False):
+            # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
+            if not user32.RegisterHotKey(hwnd, self.HOTKEY_ID, 0x1 | 0x2 | 0x4000, ord("G")):
+                logging.getLogger("guard").warning("Горячая клавиша Ctrl+Alt+G занята другой программой")
+
+    def on_hotkey(self, on: bool) -> None:
+        self.set_pref("hotkey", on)
+        self._apply_hotkey()
+        logging.getLogger("guard").info("Горячая клавиша Ctrl+Alt+G: %s", "включена" if on else "выключена")
+
+    def nativeEvent(self, event_type, message):
+        if bytes(event_type) == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam == self.HOTKEY_ID:  # WM_HOTKEY
+                self.toggle()
+                return True, 0
+        return super().nativeEvent(event_type, message)
 
     def _stop_worker(self) -> None:
         self.timer.stop()
@@ -1373,14 +1703,17 @@ class MainWindow(QWidget):
     # --- отрисовка состояния ---
 
     def render(self, s: Snapshot) -> None:
-        if s is not self._last:
+        fresh = s is not self._last  # тот же снимок перерисовываем при смене темы или результата проверки
+        if fresh:
             self.stats.update(s)
         self._last = s
+        v4 = [ip for ip in s.net.tun_ips if ":" not in ip]
+        netio.set_source((v4 or s.net.tun_ips)[0] if s.net.via_vpn and s.net.tun_ips else None)
         self._enabled = s.enabled
         first = self._prev_state is None
         self.animate_title = not first
         self.home.render(s, self.stats, self)
-        self.statsp.render(s, self.stats)
+        self.statsp.render(s, self.stats, self.claude_view)
         self.appsp.render(s)
         self.settings.render(s)
         accent = {State.ONLINE: P.accent, State.BLOCKED: P.red, State.OFF: P.muted, State.LEAK: P.red}[s.state]
@@ -1397,9 +1730,12 @@ class MainWindow(QWidget):
         self.tray_toggle.setText(tr("tray_off") if s.enabled else tr("tray_on"))
 
         prev = self._prev_state
+        if fresh and s.closed:
+            self._notify(tr("tray_closed", n=len(s.closed), names=", ".join(sorted(set(s.closed)))), True)
         if prev is not None and s.state != prev:
             if s.state in (State.BLOCKED, State.LEAK) and prev in (State.ONLINE, State.OFF):
                 self._notify(self.home.sub.text(), True)
             elif s.state in (State.ONLINE, State.OFF) and prev in (State.BLOCKED, State.LEAK):
                 self._notify(tr("tray_back"), False)
+                QTimer.singleShot(3000, self.check_view)  # VPN мог вернуться через другой сервер или страну
         self._prev_state = s.state

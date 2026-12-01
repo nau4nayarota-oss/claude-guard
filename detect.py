@@ -1,9 +1,12 @@
 """Поиск exe Claude, TUN-адаптера VPN и текущего маршрута."""
 import ctypes
+import ipaddress
 import os
 import re
 import socket
+import subprocess
 import time
+import winreg
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,6 +146,151 @@ _VER_DESKTOP = re.compile(r"\\Claude_(\d+(?:\.\d+)+)_", re.I)
 _VER_CODE = re.compile(r"\\claude-code\\(\d+(?:\.\d+)+)\\", re.I)
 
 
+class _PE32(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260)]
+
+
+_k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_k32.Process32FirstW.argtypes = _k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PE32)]
+_k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32.OpenProcess.restype = wt.HANDLE
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def _proc_table() -> list[tuple[int, int, str]]:
+    """(pid, ppid, имя exe) всех процессов одним снимком. psutil для ppid снимает таблицу заново
+    на каждый процесс — 3 с с GIL, окно бы замирало."""
+    snap = _k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wt.HANDLE(-1).value:
+        return []
+    out, e = [], _PE32()
+    e.dwSize = ctypes.sizeof(_PE32)
+    try:
+        ok = _k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            out.append((e.th32ProcessID, e.th32ParentProcessID, e.szExeFile.lower()))
+            ok = _k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        _k32.CloseHandle(snap)
+    return out
+
+
+def _exe_of(pid: int) -> str:
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+        return buf.value if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        _k32.CloseHandle(h)
+
+
+def descendants(parent_paths) -> list[str]:
+    """exe всех процессов, запущенных программами под защитой (на любую глубину)."""
+    want = {os.path.normcase(os.path.abspath(p)) for p in parent_paths}
+    names = {os.path.basename(p) for p in want}
+    table = _proc_table()
+    kids: dict[int, list[int]] = {}
+    for pid, ppid, _ in table:
+        kids.setdefault(ppid, []).append(pid)
+    parents = {pid for pid, _, name in table if name in names and os.path.normcase(_exe_of(pid)) in want}
+    out, seen, stack = set(), set(parents), list(parents)
+    while stack:
+        for c in kids.get(stack.pop(), ()):
+            if c in seen:
+                continue
+            seen.add(c)
+            stack.append(c)
+            exe = _exe_of(c)
+            if exe and os.path.normcase(exe) not in want:
+                out.add(exe)
+    return sorted(out)
+
+
+def leak_report() -> dict:
+    """DNS и IPv6 мимо VPN — для карточки «Проверка утечек»."""
+    found = [a for a in _adapters(with_dns=True) if not a.loopback and a.up]
+    vpn = {a.name for a in found if a.vpn_like}
+    dns = [(a.name, a.dns) for a in found if a.name not in vpn and a.dns]
+    ipv6 = [(a.name, ip) for a in found if a.name not in vpn for ip in a.ips
+            if ":" in ip and ipaddress.ip_address(ip).is_global]
+    return {"dns": dns, "ipv6": ipv6, "smhnr_off": smhnr_disabled()}
+
+
+_SMHNR_KEY = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+
+
+def smhnr_disabled() -> bool:
+    """Выключена ли рассылка DNS-запросов сразу во все адаптеры (Smart Multi-Homed Name Resolution)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SMHNR_KEY) as k:
+            return bool(winreg.QueryValueEx(k, "DisableSmartNameResolution")[0])
+    except OSError:
+        return False
+
+
+def set_smhnr_disabled(on: bool) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, _SMHNR_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, "DisableSmartNameResolution", 0, winreg.REG_DWORD, 1)
+        else:
+            try:
+                winreg.DeleteValue(k, "DisableSmartNameResolution")
+            except FileNotFoundError:
+                pass
+
+
+# окна VPN-клиентов: их перезапуск обычно и поднимает туннель заново (ядра и службы не трогаем)
+VPN_GUI = {"happ.exe", "v2rayn.exe", "hiddify.exe", "nekoray.exe", "nekobox.exe", "throne.exe", "clash-verge.exe",
+           "amneziavpn.exe"}
+
+
+def restart_vpn_gui() -> list[str]:
+    """Закрывает запущенный VPN-клиент и открывает заново через explorer.exe — от имени пользователя,
+    а не нашего администратора: иначе подменённый «happ.exe» получил бы права админа."""
+    exes: dict[str, list[int]] = {}
+    for pid, _, name in _proc_table():
+        if name in VPN_GUI:
+            exe = _exe_of(pid)
+            if exe:
+                exes.setdefault(exe, []).append(pid)
+    for pids in exes.values():
+        for pid in pids:
+            try:
+                p = psutil.Process(pid)
+                for c in p.children(recursive=True):
+                    c.kill()
+                p.kill()
+            except psutil.Error:
+                pass
+    if exes:
+        time.sleep(1.5)  # даём процессу освободить туннель и мьютекс единственного экземпляра
+    for exe in exes:
+        subprocess.Popen(["explorer.exe", exe])
+    return [os.path.basename(e) for e in exes]
+
+
+def kill_exes(paths) -> list[str]:
+    """Завершает все процессы с этими exe; возвращает имена закрытых."""
+    want = {os.path.normcase(os.path.abspath(p)) for p in paths}
+    closed = []
+    for p in psutil.process_iter(["exe", "name"]):
+        try:
+            exe = p.info["exe"]
+            if p.pid != os.getpid() and exe and os.path.normcase(os.path.abspath(exe)) in want:
+                p.kill()
+                closed.append(p.info["name"] or os.path.basename(exe))
+        except (psutil.Error, OSError):
+            pass
+    return closed
+
+
 def _vkey(v: str) -> tuple:
     return tuple(int(x) for x in v.split("."))
 
@@ -170,6 +318,7 @@ class Adapter:
     ips: list[str]
     loopback: bool
     hardware: bool  # физическая сетевая карта или Hyper-V — VPN-адаптером быть не может
+    dns: list[str] = field(default_factory=list)
 
     @property
     def vpn_like(self) -> bool:
@@ -281,13 +430,14 @@ def _sockaddr_ip(sa: _SOCKET_ADDRESS) -> str | None:
     return None
 
 
-def _adapters() -> list[Adapter]:
+def _adapters(with_dns: bool = False) -> list[Adapter]:
     """Сетевые адаптеры с адресами; имена — те же, что показывает psutil и «Сетевые подключения»."""
     global _gaa_buf
     size = ctypes.c_ulong(len(_gaa_buf))
     rc = ERROR_BUFFER_OVERFLOW
     for _ in range(3):
-        rc = _iphlp.GetAdaptersAddresses(socket.AF_UNSPEC, GAA_FLAGS, None, _gaa_buf, ctypes.byref(size))
+        flags = GAA_FLAGS & ~0x8 if with_dns else GAA_FLAGS
+        rc = _iphlp.GetAdaptersAddresses(socket.AF_UNSPEC, flags, None, _gaa_buf, ctypes.byref(size))
         if rc != ERROR_BUFFER_OVERFLOW:
             break
         _gaa_buf = ctypes.create_string_buffer(size.value + 4096)
@@ -309,8 +459,14 @@ def _adapters() -> list[Adapter]:
         row = _MIB_IF_ROW2(InterfaceIndex=a.IfIndex)
         hw = _iphlp.GetIfEntry2(ctypes.byref(row)) == 0 and bool(row.InterfaceAndOperStatusFlags & 1)
         desc = a.Description or ""
+        dns, d = [], ctypes.cast(a.FirstDnsServerAddress, ctypes.POINTER(_UNICAST)) if with_dns else None
+        while d:  # у IP_ADAPTER_DNS_SERVER_ADDRESS те же первые поля, что у unicast
+            ip = _sockaddr_ip(d.contents.Address)
+            if ip and not ip.lower().startswith("fec0:"):  # fec0::… — устаревшие «site-local» заглушки Windows
+                dns.append(ip)
+            d = d.contents.Next
         out.append(Adapter(a.FriendlyName or "", desc, int(a.IfIndex), a.OperStatus == IF_OPER_UP,
-                           ips, a.IfType == IF_TYPE_LOOPBACK, hw or "hyper-v" in desc.lower()))
+                           ips, a.IfType == IF_TYPE_LOOPBACK, hw or "hyper-v" in desc.lower(), dns))
         node = a.Next
     return out
 
