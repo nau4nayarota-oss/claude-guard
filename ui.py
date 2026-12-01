@@ -10,15 +10,16 @@ import time
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QThread, QTimer, Signal, Slot)
 from PySide6.QtGui import QAction, QFont, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
-                               QLabel, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget,
-                               QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy,
+                               QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
+import apps
 import guard
 import i18n
 import monster
 from guard import MODE_CLAUDE, MODE_SYSTEM, Snapshot, State
 from i18n import tr
-from widgets import (P, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
+from widgets import (P, AppList, Card, Chips, GlitchButton, GlitchTitle, IconButton, LiveDot, NavButton, PathList,
                      SectionLabel, Segmented, Select, SettingRow, SmallButton, StatTile, Switch, TrafficPanel,
                      ValueLabel, bytes_text, font, rate_text)
 
@@ -68,6 +69,9 @@ QMessageBox QPushButton {{ background: {c['panel_hi']}; color: {c['text']}; bord
                           padding: 6px 18px; min-width: 70px; }}
 QMessageBox QPushButton:hover {{ background: {c['accent']}; color: {c['ink']}; }}
 QFrame#vline {{ background: {c['line']}; }}
+QLineEdit {{ background: {c['panel_hi']}; color: {c['text']}; border: 1px solid {c['line']}; padding: 6px 10px;
+            selection-background-color: {c['red']}; }}
+QLineEdit:focus {{ border-color: {c['line_hi']}; }}
 """
 
 
@@ -78,9 +82,10 @@ _EXE_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\\n]*\\)+([^\\\n]+?\.(?:exe|dll))", re
 _TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("Адрес TUN", "TUN"),
          ("Защита включена", "ON"), ("Защита выключена", "OFF"), ("Все фильтры", "WFP"), ("Фильтры", "WFP"),
          ("Режим защиты", "MODE"), ("Локальная сеть", "LAN"), ("Под защитой", "EXE"), ("Новый exe", "+EXE"),
-         ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Свой путь", "CFG"), ("Обновление", "UPD"),
-         ("Автозапуск", "SYS"), ("Старт", "SYS"))
+         ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Своя программа", "CFG"), ("Пресет", "CFG"),
+         ("Обновление", "UPD"), ("Автозапуск", "SYS"), ("Старт", "SYS"))
 LOG_GROUPS = (None, {"VPN", "TUN"}, {"WFP", "ON", "OFF", "MODE", "LAN"}, {"EXE", "+EXE", "-EXE", "CFG", "UPD"}, "err")
+PAGES = ("home", "apps", "stats", "logs", "settings")
 
 
 class LogBridge(QObject, logging.Handler):
@@ -123,6 +128,7 @@ class GuardWorker(QObject):
     """Опрос процессов/сети и работа с WFP — в отдельном потоке, чтобы не дёргать анимации."""
     snapshot = Signal(object)
     toggled = Signal(object)
+    scanned = Signal(str, object)
 
     def __init__(self, g: guard.Guard):
         super().__init__()
@@ -156,6 +162,20 @@ class GuardWorker(QObject):
     def drop_all(self) -> None:
         self.g.drop_all_filters()
         self.snapshot.emit(self.g.tick())
+
+    @Slot(str, bool)
+    def set_preset(self, pid: str, on: bool) -> None:
+        self.g.set_preset(pid, on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(str)
+    def scan(self, kind: str) -> None:
+        try:
+            res = apps.network_processes() if kind == "net" else apps.installed_programs()
+        except OSError as e:
+            logging.getLogger("guard").error("Поиск программ: %s", e)
+            res = []
+        self.scanned.emit(kind, res)
 
 
 # --- статистика сессии ---
@@ -248,6 +268,14 @@ def _vbox(parent: QWidget | None = None, spacing: int = 10) -> QVBoxLayout:
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(spacing)
     return lay
+
+
+def _padded(w: QWidget) -> QWidget:
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(10, 2, 10, 8)
+    lay.addWidget(w)
+    return box
 
 
 def _heading(text: str) -> QLabel:
@@ -381,11 +409,15 @@ class HomePage(Page):
                         None, P.accent if s.enabled else P.dim)
         self.traffic.push(st.rate[0], st.rate[1], n.tun_name or tr("no_tun"))
 
-        run = {p: os.path.normcase(os.path.abspath(p)) in s.running for p in s.paths}
-        order = sorted(s.paths, key=lambda p: (not run[p], _short(p).lower()))
-        self.chips.set_items([(_short(p), p, run[p]) for p in order])
-        self.sec.set_right(tr("sec_counts", n=len(s.paths), k=sum(run.values()), f=tr("on") if s.enabled else tr("off")),
-                           P.text if s.enabled else P.muted)
+        # плашка на программу, а не на каждый exe: у браузеров и IDE их десятки
+        items = []
+        for _, name, exes in s.groups:
+            n_run = sum(1 for p in exes if os.path.normcase(os.path.abspath(p)) in s.running)
+            items.append((f"{name} · {len(exes)}", "\n".join(exes), n_run > 0))
+        items.sort(key=lambda it: (not it[2], it[0].lower()))
+        self.chips.set_items(items)
+        self.sec.set_right(tr("sec_counts", g=len(s.groups), n=len(s.paths), k=len(s.running),
+                              f=tr("on") if s.enabled else tr("off")), P.text if s.enabled else P.muted)
 
 
 class StatsPage(Page):
@@ -508,6 +540,127 @@ class LogsPage(Page):
             os.startfile(f)
 
 
+class AppsPage(Page):
+    """Какие программы держать только на VPN: пресеты, свои пути и поиск по ПК."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(max_w=980)
+        self.win = win
+        self._kind: str | None = None
+        self._raw: list[dict] = []
+        self._snap: Snapshot | None = None
+        self.v.addWidget(_heading(tr("page_apps")))
+
+        self.v.addSpacing(4)
+        self.v.addWidget(SectionLabel(tr("g_presets")))
+        card = Card()
+        self.v.addWidget(card)
+        self.presets: dict[str, tuple[SettingRow, Switch]] = {}
+        for pr in apps.PRESETS:
+            sw = Switch()
+            sw.toggled.connect(lambda on, pid=pr.id: win.req_preset.emit(pid, on))
+            row = card.add(SettingRow(pr.name, tr("p_none"), sw))
+            self.presets[pr.id] = (row, sw)
+
+        self.v.addSpacing(4)
+        self.v.addWidget(SectionLabel(tr("g_own")))
+        card = Card()
+        self.v.addWidget(card)
+        bf, be = SmallButton(tr("add_folder")), SmallButton(tr("add_exe"))
+        bf.clicked.connect(lambda: win.pick_path("custom_paths", folder=True))
+        be.clicked.connect(lambda: win.pick_path("custom_paths", folder=False))
+        card.add(SettingRow(tr("r_own"), tr("r_own_hint"), bf, be))
+        self.own = PathList(tr("own_empty"))
+        self.own.removed.connect(lambda p: win.req_list.emit("custom_paths", p, False))
+        card.add(_padded(self.own))
+
+        self.v.addSpacing(4)
+        self.v.addWidget(SectionLabel(tr("g_scan")))
+        card = Card()
+        self.v.addWidget(card)
+        bn, bi = SmallButton(tr("scan_net")), SmallButton(tr("scan_inst"))
+        bn.clicked.connect(lambda: self._scan("net"))
+        bi.clicked.connect(lambda: self._scan("inst"))
+        card.add(SettingRow(tr("g_scan"), tr("r_scan_hint"), bn, bi))
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText(tr("scan_filter"))
+        self.filter.setFont(font("mono", 8.6))
+        self.filter.textChanged.connect(self._refill)
+        self.results = AppList(tr("scan_idle"))
+        self.results.labels = {"add": tr("act_add"), "protected": tr("st_protected"), "vpn": tr("st_vpn"),
+                               "system": tr("st_system")}
+        self.results.add.connect(lambda p: win.req_list.emit("custom_paths", p, True))
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(10, 4, 10, 10)
+        bl.setSpacing(8)
+        bl.addWidget(self.filter)
+        bl.addWidget(self.results)
+        card.add(box)
+        self.v.addStretch(1)
+
+    def _scan(self, kind: str) -> None:
+        self._kind, self._raw = kind, []
+        self.results.set_items([], tr("scan_busy"))
+        self.win.req_scan.emit(kind)
+
+    def on_scanned(self, kind: str, res: list) -> None:
+        if kind == self._kind:
+            self._raw = res
+            self._refill()
+
+    def _status(self, path: str, is_dir: bool) -> str:
+        s = self._snap
+        norm = lambda p: os.path.normcase(os.path.abspath(p))  # noqa: E731
+        n = norm(path)
+        vpn = {norm(p) for p in s.vpn_apps} if s else set()
+        prot = {norm(p) for p in s.paths} if s else set()
+        if n.startswith(apps.WINDIR):
+            return "system"
+        if is_dir:
+            pre = n.rstrip("\\") + "\\"
+            if any(v.startswith(pre) for v in vpn):
+                return "vpn"
+            return "protected" if any(p.startswith(pre) for p in prot) else "add"
+        if n in vpn:
+            return "vpn"
+        return "protected" if n in prot else "add"
+
+    def _refill(self) -> None:
+        if self._kind is None:
+            return
+        q = self.filter.text().strip().lower()
+        items = []
+        for e in self._raw:
+            if q and q not in e["name"].lower() and q not in e["path"].lower():
+                continue
+            if self._kind == "net":
+                info = tr("conns", n=e["conns"], h=e["hosts"])
+                status = self._status(e["path"], False)
+            else:
+                info = tr("src_store") if e.get("source") == "store" else ""
+                status = self._status(e["path"], True)
+            items.append({"name": e["name"], "path": e["path"], "info": info, "status": status})
+            if len(items) >= 150:  # дальше — фильтром
+                break
+        self.results.set_items(items, tr("scan_nothing"))
+
+    def render(self, s: Snapshot) -> None:
+        self._snap = s
+        for st in s.presets:
+            row, sw = self.presets[st["id"]]
+            if sw.isChecked() != st["enabled"]:
+                sw.set_silent(st["enabled"])
+            hint = tr("p_found", n=st["found"]) if st["found"] else tr("p_none")
+            if st["running"]:
+                hint += " · " + tr("p_running", n=st["running"])
+            if row.hint.text() != hint:
+                row.hint.setText(hint)
+        self.own.set_items([(p, True) for p in s.custom_paths])
+        if self._raw:
+            self._refill()
+
+
 class SettingsPage(Page):
     def __init__(self, win: "MainWindow"):
         super().__init__(max_w=900)
@@ -537,22 +690,13 @@ class SettingsPage(Page):
         self.auto.toggled.connect(win.on_autostart)
         g.add(SettingRow(tr("r_autostart"), tr("r_autostart_hint"), self.auto))
 
-        g = group("g_claude")
-        bf, be = SmallButton(tr("add_folder")), SmallButton(tr("add_exe"))
-        bf.clicked.connect(lambda: win.pick_path("custom_paths", folder=True))
-        be.clicked.connect(lambda: win.pick_path("custom_paths", folder=False))
-        g.add(SettingRow(tr("r_custom"), tr("r_custom_hint"), bf, be))
-        self.custom = PathList(tr("custom_empty"))
-        self.custom.removed.connect(lambda p: win.req_list.emit("custom_paths", p, False))
-        g.add(self._padded(self.custom))
-
         g = group("g_vpn")
         bv = SmallButton(tr("add_exe"))
         bv.clicked.connect(lambda: win.pick_path("vpn_apps", folder=False))
         g.add(SettingRow(tr("r_vpn"), tr("r_vpn_hint"), bv))
         self.vpn = PathList(tr("vpn_empty"))
         self.vpn.removed.connect(lambda p: win.req_list.emit("vpn_apps", p, False))
-        g.add(self._padded(self.vpn))
+        g.add(_padded(self.vpn))
 
         g = group("g_ui")
         langs = Select(["Русский", "English"], i18n.LANGS.index(i18n.lang()))
@@ -579,19 +723,10 @@ class SettingsPage(Page):
         g.add(SettingRow(tr("r_drop"), tr("r_drop_hint"), bd))
         self.v.addStretch(1)
 
-    @staticmethod
-    def _padded(w: QWidget) -> QWidget:
-        box = QWidget()
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 2, 10, 8)
-        lay.addWidget(w)
-        return box
-
     def render(self, s: Snapshot) -> None:
         self.mode.set_index(1 if s.mode == MODE_SYSTEM else 0)
         if self.lan.isChecked() != s.allow_lan:
             self.lan.set_silent(s.allow_lan)
-        self.custom.set_items([(p, True) for p in s.custom_paths])
         self.vpn.set_items([(p, True) for p in s.vpn_apps])
         self.ver["desktop"].setText(s.versions.get("desktop") or tr("v_none"))
         self.ver["code"].setText(s.versions.get("code") or tr("v_none"))
@@ -613,9 +748,8 @@ class SideBar(QWidget):
         lay.addWidget(logo)
         lay.addSpacing(14)
         self.buttons: list[NavButton] = []
-        for i, (kind, key) in enumerate((("home", "nav_home"), ("stats", "nav_stats"), ("logs", "nav_logs"),
-                                         ("settings", "nav_settings"))):
-            b = NavButton(kind, tr(key))
+        for i, kind in enumerate(PAGES):
+            b = NavButton(kind, tr(f"nav_{kind}"))
             b.clicked.connect(lambda _=False, i=i: win.go(i))
             lay.addWidget(b, 0, Qt.AlignHCenter)
             self.buttons.append(b)
@@ -640,6 +774,8 @@ class MainWindow(QWidget):
     req_lan = Signal(bool)
     req_list = Signal(str, str, bool)
     req_drop = Signal()
+    req_preset = Signal(str, bool)
+    req_scan = Signal(str)
 
     def __init__(self, g: guard.Guard, log_bridge: LogBridge):
         super().__init__()
@@ -689,6 +825,9 @@ class MainWindow(QWidget):
         self.req_lan.connect(self._worker.set_lan)
         self.req_list.connect(self._worker.edit_list)
         self.req_drop.connect(self._worker.drop_all)
+        self.req_preset.connect(self._worker.set_preset)
+        self.req_scan.connect(self._worker.scan)
+        self._worker.scanned.connect(lambda kind, res: self.appsp.on_scanned(kind, res))
         self._worker.snapshot.connect(self.render)
         self._worker.toggled.connect(self._on_toggled)
         self._thread.start()
@@ -742,10 +881,11 @@ class MainWindow(QWidget):
 
         self.stack = QStackedWidget()
         self.home = HomePage(self)
+        self.appsp = AppsPage(self)
         self.statsp = StatsPage()
         self.logs = LogsPage(self.bridge)
         self.settings = SettingsPage(self)
-        for p in (self.home, self.statsp, self.logs, self.settings):
+        for p in (self.home, self.appsp, self.statsp, self.logs, self.settings):
             self.stack.addWidget(p)
         cv.addWidget(self.stack, 1)
         lay.addWidget(content, 1)
@@ -918,6 +1058,7 @@ class MainWindow(QWidget):
         self.animate_title = not first
         self.home.render(s, self.stats, self)
         self.statsp.render(s, self.stats)
+        self.appsp.render(s)
         self.settings.render(s)
         accent = {State.ONLINE: P.accent, State.BLOCKED: P.red, State.OFF: P.muted, State.LEAK: P.red}[s.state]
         self.live.set_color(accent)

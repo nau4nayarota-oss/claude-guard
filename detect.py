@@ -106,15 +106,26 @@ VPN_PROCS = {"happ.exe", "happd.exe", "xray.exe", "sing-box.exe", "v2ray.exe", "
 _SUBDIRS = {"core", "tun", "tun2", "bin", "cores", "app"}
 
 
-def vpn_client_exes() -> list[str]:
+def proc_scan(names: set[str]) -> dict[str, set[str]]:
+    """Имя процесса -> пути exe, только для нужных имён: exe() дорогой, остальные процессы не трогаем."""
+    want = {n.lower() for n in names}
+    out: dict[str, set[str]] = {}
+    for p in psutil.process_iter(["name"]):
+        n = (p.info["name"] or "").lower()
+        if n in want:
+            try:
+                out.setdefault(n, set()).add(p.exe())
+            except (psutil.Error, OSError):
+                pass
+    return out
+
+
+def vpn_client_exes(procs: dict[str, set[str]]) -> list[str]:
     """Все exe из папок запущенных VPN-клиентов (у Happ рядом лежат core\\xray, tun\\sing-box и т.д.)."""
     roots = set()
-    for p in psutil.process_iter(["name"]):
-        if (p.info["name"] or "").lower() in VPN_PROCS:
-            try:
-                d = Path(p.exe()).parent
-            except (psutil.Error, OSError):
-                continue
+    for n in VPN_PROCS:
+        for exe in procs.get(n, ()):
+            d = Path(exe).parent
             roots.add(d.parent if d.name.lower() in _SUBDIRS else d)
     out = []
     for r in roots:
@@ -134,19 +145,6 @@ def claude_versions(paths) -> dict[str, str]:
     desk = {m.group(1) for p in paths if (m := _VER_DESKTOP.search(p))}
     code = {m.group(1) for p in paths if (m := _VER_CODE.search(p))}
     return {"desktop": max(desk, key=_vkey) if desk else "", "code": max(code, key=_vkey) if code else ""}
-
-
-def running_claude(names: set[str] = frozenset()) -> list[str]:
-    """Пути запущенных claude.exe и процессов с именами из names (exe() дорогой — берём только у них)."""
-    want = {n.lower() for n in names} | {"claude.exe"}
-    res = []
-    for p in psutil.process_iter(["name"]):
-        if (p.info["name"] or "").lower() in want:
-            try:
-                res.append(p.exe())
-            except (psutil.Error, OSError):
-                pass
-    return res
 
 
 def dedup(paths) -> dict[str, str]:

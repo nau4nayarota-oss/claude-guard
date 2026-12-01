@@ -56,8 +56,10 @@ flowchart LR
 
 ## ✨ Возможности
 
-- 🛡 **Два режима**: блокировать без VPN **только Claude** или **весь компьютер** (пропускается только VPN-клиент, DHCP и, по желанию, локальная сеть)
-- 🔍 **Автопоиск** всех exe Claude: Desktop (MSIX, все версии), Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, `chrome-native-host` — плюс свои папки вручную
+- 🛡 **Два режима**: блокировать без VPN **только выбранные программы** или **весь компьютер** (пропускается только VPN-клиент, DHCP и, по желанию, локальная сеть)
+- 🧩 **Не только Claude**: готовые пресеты **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Яндекс Браузер** — тумблером; любые свои папки и exe
+- 📡 **Поиск программ**: «В сети сейчас» — процессы с открытыми интернет-соединениями, «Установленные» — из реестра и Microsoft Store; защитить можно в один клик. VPN-клиент и системные файлы защитить нельзя — чтобы VPN не отрезал сам себя
+- 🔍 **Автопоиск** всех exe Claude: Desktop (MSIX, все версии), Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, `chrome-native-host`
 - 🌐 **Автоопределение VPN-клиента** (Happ, xray, sing-box, v2ray, clash/mihomo, hiddify, nekobox, AmneziaVPN, WireGuard)
 - 📊 **Статистика**: время на VPN, падения, время без VPN, трафик через туннель, график за 5 минут
 - 📜 **Журнал** с фильтрами: VPN / WFP / EXE / ошибки — видно, падал ли VPN на самом деле
@@ -68,6 +70,9 @@ flowchart LR
 ## 🖼 Скриншоты
 
 <table>
+<tr>
+<td colspan="2"><img src="docs/apps.png" alt="Программы"><br><sub><b>Программы</b> — пресеты, свои папки, поиск активных в сети и установленных</sub></td>
+</tr>
 <tr>
 <td width="50%"><img src="docs/stats.png" alt="Статистика"><br><sub><b>Статистика</b> — VPN, падения, трафик</sub></td>
 <td width="50%"><img src="docs/settings.png" alt="Настройки"><br><sub><b>Настройки</b> — режимы, свои пути, VPN-клиент</sub></td>
@@ -149,6 +154,7 @@ main.py      — точка входа, повышение прав, single inst
 guard.py     — ядро: состояние, синхронизация фильтров, конфиг, автозапуск
 wfp.py       — ctypes-обёртка Windows Filtering Platform
 detect.py    — поиск exe Claude, VPN-клиента, TUN-адаптера, маршрута
+apps.py      — пресеты программ, поиск установленных и процессов с сетью
 ui.py        — окно, страницы, трей, фоновый поток опроса
 widgets.py   — кастомные виджеты, темы
 monster.py   — анимированный монстр и иконки
@@ -165,7 +171,8 @@ assets/      — слои монстра, иконка
 **Highlights**
 
 - Works even with Windows Firewall disabled (talks to WFP directly); filters survive reboots and app crashes
-- Two modes: block **Claude only** or the **whole computer** (VPN client, DHCP and optionally LAN stay allowed)
+- Two modes: block **selected apps only** or the **whole computer** (VPN client, DHCP and optionally LAN stay allowed)
+- Not only Claude: one-click presets for **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Yandex Browser**, any custom folder/exe, plus search through apps that are online right now or installed
 - Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN client (Happ, xray, sing-box, …)
 - Integrity check every 5 s restores filters removed by anyone else
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler

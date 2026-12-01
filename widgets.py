@@ -149,6 +149,12 @@ def draw_icon(p: QPainter, kind: str, c: QPointF, s: float, color: QColor) -> No
         p.drawLine(QPointF(x - s * 0.55, y - s * 0.3), QPointF(x - s * 0.2, y))
         p.drawLine(QPointF(x - s * 0.2, y), QPointF(x - s * 0.55, y + s * 0.3))
         p.drawLine(QPointF(x + s * 0.05, y + s * 0.32), QPointF(x + s * 0.55, y + s * 0.32))
+    elif kind == "apps":  # сетка 2x2
+        a = s * 0.42
+        for dx in (-1, 1):
+            for dy in (-1, 1):
+                p.drawRoundedRect(QRectF(x + dx * (a * 1.15) - a * 0.95, y + dy * (a * 1.15) - a * 0.95,
+                                         a * 1.9, a * 1.9), 2.2, 2.2)
     elif kind == "settings":  # шестерёнка
         p.drawEllipse(c, s * 0.32, s * 0.32)
         p.drawEllipse(c, s * 0.68, s * 0.68)
@@ -868,12 +874,13 @@ class SettingRow(HoverMixin, QWidget):
         self.title.setFont(font("display", 10.5))
         self.title.setStyleSheet(f"color: {P.text.name()}; background: transparent;")
         texts.addWidget(self.title)
+        self.hint: QLabel | None = None
         if hint:
-            h = QLabel(hint)
-            h.setWordWrap(True)
-            h.setFont(font("mono", 7.8))
-            h.setStyleSheet(f"color: {P.muted.name()}; background: transparent;")
-            texts.addWidget(h)
+            self.hint = QLabel(hint)
+            self.hint.setWordWrap(True)
+            self.hint.setFont(font("mono", 7.8))
+            self.hint.setStyleSheet(f"color: {P.muted.name()}; background: transparent;")
+            texts.addWidget(self.hint)
         outer.addLayout(texts, 1)
         if controls:
             box = QHBoxLayout()
@@ -981,6 +988,101 @@ class PathList(QWidget):
                 p.setPen(QPen(P.red if hx else P.muted, 1.6, Qt.SolidLine, Qt.RoundCap))
                 p.drawLine(c + QPointF(-4, -4), c + QPointF(4, 4))
                 p.drawLine(c + QPointF(-4, 4), c + QPointF(4, -4))
+
+
+class AppList(QWidget):
+    """Результаты поиска программ: имя, путь, пояснение и действие справа («+ защитить» или статус)."""
+    add = Signal(str)
+    ROW = 46
+    ACT_W = 132
+
+    def __init__(self, message: str):
+        super().__init__()
+        self.items: list[dict] = []
+        self.message = message
+        self.labels: dict[str, str] = {}
+        self._hover = (-1, False)
+        self.setMouseTracking(True)
+        self.setFixedHeight(self.ROW)
+
+    def set_items(self, items: list[dict], message: str = "") -> None:
+        self.items, self.message = list(items), message
+        self.setFixedHeight(max(1, len(self.items)) * self.ROW)
+        self.update()
+
+    def _act_rect(self, i: int) -> QRectF:
+        return QRectF(self.width() - self.ACT_W - 6, i * self.ROW + 9, self.ACT_W, self.ROW - 18)
+
+    def _at(self, pos: QPointF) -> tuple[int, bool]:
+        i = int(pos.y() // self.ROW)
+        if 0 <= i < len(self.items):
+            return i, self.items[i]["status"] == "add" and self._act_rect(i).contains(pos)
+        return -1, False
+
+    def mouseMoveEvent(self, e):
+        h = self._at(e.position())
+        if h != self._hover:
+            self._hover = h
+            self.setCursor(Qt.PointingHandCursor if h[1] else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = (-1, False)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        i, on_act = self._at(e.position())
+        if on_act:
+            self.add.emit(self.items[i]["path"])
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            i, _ = self._at(QPointF(e.pos()))
+            if i >= 0:
+                QToolTip.showText(e.globalPos(), self.items[i]["path"], self)
+            return True
+        return super().event(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.items:
+            p.setFont(font("mono", 8.4))
+            p.setPen(P.muted)
+            p.drawText(QRectF(self.rect()).adjusted(6, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, self.message)
+            return
+        nf, pf, bf = font("display", 10.2), font("mono", 7.8), font("mono", 7.6, QFont.Bold, 1.4)
+        for i, it in enumerate(self.items):
+            r = QRectF(0, i * self.ROW, self.width(), self.ROW)
+            if i == self._hover[0]:
+                p.fillRect(r.adjusted(0, 2, 0, -2), P.panel_hi)
+            text_w = r.width() - self.ACT_W - 24
+            p.setFont(nf)
+            p.setPen(P.text if it["status"] != "system" else P.muted)
+            p.drawText(QRectF(10, r.top() + 6, text_w, 18), Qt.AlignVCenter | Qt.AlignLeft,
+                       QFontMetricsF(nf).elidedText(it["name"], Qt.ElideRight, text_w * 0.62))
+            p.setFont(pf)
+            p.setPen(P.muted)
+            p.drawText(QRectF(10, r.top() + 6, text_w, 18), Qt.AlignVCenter | Qt.AlignRight, it.get("info", ""))
+            p.drawText(QRectF(10, r.top() + 24, text_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
+                       QFontMetricsF(pf).elidedText(it["path"], Qt.ElideMiddle, text_w))
+            a = self._act_rect(i)
+            label = self.labels.get(it["status"], "")
+            p.setFont(bf)
+            if it["status"] == "add":
+                hov = self._hover == (i, True)
+                path = chamfer(a.adjusted(0.5, 0.5, -0.5, -0.5), 6)
+                p.fillPath(path, P.accent if hov else P.panel_hi)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(P.accent if hov else P.line_hi, 1))
+                p.drawPath(path)
+                p.setPen(P.ink if hov else P.text)
+            else:
+                p.setPen({"protected": P.accent, "vpn": P.red_soft}.get(it["status"], P.dim))
+            p.drawText(a, Qt.AlignCenter, label)
+            if i < len(self.items) - 1:
+                p.setPen(QPen(P.line, 1))
+                p.drawLine(QPointF(10, r.bottom() - 0.5), QPointF(r.right() - 10, r.bottom() - 0.5))
 
 
 class Segmented(QWidget):
