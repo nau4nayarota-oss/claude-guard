@@ -60,7 +60,7 @@ flowchart LR
 - 🧩 **Не только Claude**: готовые пресеты **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Яндекс Браузер** — тумблером; любые свои папки и exe
 - 📡 **Поиск программ**: «В сети сейчас» — процессы с открытыми интернет-соединениями, «Установленные» — из реестра и Microsoft Store; защитить можно в один клик. VPN-клиент и системные файлы защитить нельзя — чтобы VPN не отрезал сам себя
 - 🔍 **Автопоиск** всех exe Claude: Desktop (MSIX, все версии), Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, `chrome-native-host`
-- 🌐 **Автоопределение VPN-клиента** (Happ, xray, sing-box, v2ray, clash/mihomo, hiddify, nekobox, AmneziaVPN, WireGuard)
+- 🌐 **Любой VPN с сетевым адаптером**: Happ, xray, sing-box, v2ray, clash/mihomo, hiddify, nekobox, WireGuard, AmneziaVPN, OpenVPN, Cloudflare WARP, NordVPN, Proton, Surfshark, Mullvad и др. находятся сами — по имени и описанию адаптера; если VPN несколько, берётся тот, через который сейчас идёт трафик. Не нашёлся — адаптер выбирается вручную в настройках
 - 📊 **Статистика**: время на VPN, падения, время без VPN, трафик через туннель, график за 5 минут
 - 📜 **Журнал** с фильтрами: VPN / WFP / EXE / ошибки — видно, падал ли VPN на самом деле
 - 🧾 **Версии Claude** и время последнего обновления
@@ -194,7 +194,7 @@ assets/      — слои монстра, иконка
 - Works even with Windows Firewall disabled (talks to WFP directly); filters survive reboots and app crashes
 - Two modes: block **selected apps only** or the **whole computer** (VPN client, DHCP and optionally LAN stay allowed)
 - Not only Claude: one-click presets for **Codex, ChatGPT, Cursor, Windsurf, VS Code, Chrome, Edge, Firefox, Yandex Browser**, any custom folder/exe, plus search through apps that are online right now or installed
-- Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN client (Happ, xray, sing-box, …)
+- Auto-detects every Claude executable (Desktop MSIX, Claude Code, `cowork-svc`, `claude-ssh-*`, `github-mcp-server`, …) and the VPN adapter of any VPN — Happ, xray, sing-box, clash, WireGuard, AmneziaVPN, OpenVPN, Cloudflare WARP, NordVPN, Proton and more, by adapter name and description (with several VPNs, the one carrying traffic wins); or pick the adapter manually in Settings
 - Integrity check every 5 s restores filters removed by anyone else
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
 - Self-update via GitHub Releases: checks on start and every 6 hours, tray notification and release notes in the app; **Update** downloads the exe, verifies its SHA-256 against the release, swaps itself and restarts — WFP filters stay in place throughout

@@ -986,10 +986,18 @@ class Select(HoverMixin, QAbstractButton):
         super().__init__()
         self._init_hover(160)
         self.options, self.index = list(options), index
+        self._menu_open = False
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(32)
         self.setMinimumWidth(140)
         self.clicked.connect(self._open)
+
+    def set_options(self, options: list[str], index: int) -> None:
+        # пока меню открыто, список не трогаем: иначе выбранный номер укажет уже на другой пункт
+        if self._menu_open or (options == self.options and index == self.index):
+            return
+        self.options, self.index = list(options), index
+        self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(220, 32)
@@ -1004,7 +1012,11 @@ class Select(HoverMixin, QAbstractButton):
         for i, o in enumerate(self.options):
             a = m.addAction(("●  " if i == self.index else "    ") + o)
             a.triggered.connect(lambda _=False, i=i: self._pick(i))
-        m.exec(self.mapToGlobal(QPoint(0, self.height() + 2)))
+        self._menu_open = True
+        try:
+            m.exec(self.mapToGlobal(QPoint(0, self.height() + 2)))
+        finally:
+            self._menu_open = False
 
     def _pick(self, i: int) -> None:
         if i != self.index:

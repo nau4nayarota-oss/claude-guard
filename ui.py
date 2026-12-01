@@ -87,7 +87,7 @@ QTextBrowser {{ background: {c['log_bg']}; color: {c['text']}; border: 1px solid
 
 _EXE_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\\n]*\\)+([^\\\n]+?\.(?:exe|dll))", re.I)
 # метка слева от строки журнала: по началу сообщения
-_TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("Адрес TUN", "TUN"),
+_TAGS = (("VPN упал", "VPN"), ("VPN вернулся", "VPN"), ("VPN-клиент", "VPN"), ("VPN-адаптер", "VPN"), ("Адрес TUN", "TUN"),
          ("Защита включена", "ON"), ("Защита выключена", "OFF"), ("Все фильтры", "WFP"), ("Фильтры", "WFP"),
          ("Режим защиты", "MODE"), ("Локальная сеть", "LAN"), ("Под защитой", "EXE"), ("Новый exe", "+EXE"),
          ("Найден claude", "+EXE"), ("Пропал", "-EXE"), ("Своя программа", "CFG"), ("Пресет", "CFG"),
@@ -169,6 +169,11 @@ class GuardWorker(QObject):
     @Slot(bool)
     def set_lan(self, on: bool) -> None:
         self.g.set_allow_lan(on)
+        self.snapshot.emit(self.g.tick())
+
+    @Slot(str)
+    def set_adapter(self, name: str) -> None:
+        self.g.set_tun_adapter(name)
         self.snapshot.emit(self.g.tick())
 
     @Slot(str, str, bool)
@@ -709,6 +714,10 @@ class SettingsPage(Page):
         g.add(SettingRow(tr("r_autostart"), tr("r_autostart_hint"), self.auto))
 
         g = group("g_vpn")
+        self.adapter = Select([tr("tun_auto_none")])
+        self.adapter.changed.connect(lambda i: win.req_adapter.emit(self._adapter_names[i]))
+        self._adapter_names = [""]
+        g.add(SettingRow(tr("r_adapter"), tr("r_adapter_hint"), self.adapter))
         bv = SmallButton(tr("add_exe"))
         bv.clicked.connect(lambda: win.pick_path("vpn_apps", folder=False))
         g.add(SettingRow(tr("r_vpn"), tr("r_vpn_hint"), bv))
@@ -827,6 +836,14 @@ class SettingsPage(Page):
         if self.lan.isChecked() != s.allow_lan:
             self.lan.set_silent(s.allow_lan)
         self.vpn.set_items([(p, True) for p in s.vpn_apps])
+        ips = dict(s.net.adapters)
+        names = list(ips)
+        if s.tun_adapter and s.tun_adapter not in ips:
+            names.append(s.tun_adapter)  # выбранный, но сейчас отключённый — чтобы выбор не «пропадал»
+        auto = tr("tun_auto", n=s.net.tun_name) if not s.tun_adapter and s.net.tun_name else tr("tun_auto_none")
+        labels = [auto, *(f"{n} · {ips[n][0]}" if ips.get(n) else f"{n} · {tr('tun_absent')}" for n in names)]
+        self._adapter_names = ["", *names]
+        self.adapter.set_options(labels, self._adapter_names.index(s.tun_adapter))
         self.ver["desktop"].setText(s.versions.get("desktop") or tr("v_none"))
         self.ver["code"].setText(s.versions.get("code") or tr("v_none"))
         self.ver["updated"].setText(s.versions_updated or "—")
@@ -871,6 +888,7 @@ class MainWindow(QWidget):
     req_enable = Signal(bool)
     req_mode = Signal(str)
     req_lan = Signal(bool)
+    req_adapter = Signal(str)
     req_list = Signal(str, str, bool)
     req_drop = Signal()
     req_preset = Signal(str, bool)
@@ -937,6 +955,7 @@ class MainWindow(QWidget):
         self.req_enable.connect(self._worker.set_enabled)
         self.req_mode.connect(self._worker.set_mode)
         self.req_lan.connect(self._worker.set_lan)
+        self.req_adapter.connect(self._worker.set_adapter)
         self.req_list.connect(self._worker.edit_list)
         self.req_drop.connect(self._worker.drop_all)
         self.req_preset.connect(self._worker.set_preset)

@@ -15,7 +15,7 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.3.6"
+__version__ = "1.3.7"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
@@ -51,6 +51,7 @@ class Snapshot:
     groups: list = field(default_factory=list)
     # состояние пресетов для страницы «Программы»: id, name, enabled, found, running
     presets: list = field(default_factory=list)
+    tun_adapter: str = ""  # выбранный вручную VPN-адаптер, пусто — авто
 
 
 @dataclass
@@ -73,6 +74,8 @@ class Config:
     vpn_apps: list[str] = field(default_factory=list)
     versions: dict = field(default_factory=dict)
     versions_updated: str = ""
+    # VPN-адаптер, выбранный вручную в настройках; пусто — ищем сами по имени и описанию
+    tun_adapter: str = ""
     # намерение пользователя: если фильтры кто-то снял, при включённой защите их надо вернуть.
     # None — старый конфиг без поля, берём фактическое состояние WFP
     enabled: bool | None = None
@@ -176,6 +179,13 @@ class Guard:
         what = "Своя программа" if which == "custom_paths" else "VPN-клиент"
         log.info("%s %s: %s", what, "добавлена" if add else "удалена", path)
 
+    def set_tun_adapter(self, name: str) -> None:
+        if name == self.cfg.tun_adapter:
+            return
+        self.cfg.tun_adapter = name
+        self.cfg.save()
+        log.info("VPN-адаптер: %s", name or "автоматически")
+
     def set_preset(self, pid: str, on: bool) -> None:
         self.cfg.presets[pid] = on
         self.cfg.save()
@@ -240,7 +250,7 @@ class Guard:
             self.cfg.save()
 
     def tick(self) -> Snapshot:
-        net = detect.net_status()
+        net = detect.net_status(self.cfg.tun_adapter)
         # переходы пишем в журнал, чтобы по нему было видно, падал ли VPN на самом деле
         if self._via_vpn is not None and net.via_vpn != self._via_vpn:
             if net.via_vpn:
@@ -330,7 +340,8 @@ class Guard:
                         self.error, self.warning if self.enabled else None, self.cfg.mode,
                         self._system_active and self.enabled, self.cfg.allow_lan, list(self.cfg.custom_paths),
                         list(self.cfg.vpn_apps), dict(self.cfg.versions), self.cfg.versions_updated,
-                        self._filters if self.enabled else 0, list(self._groups), list(self._statuses))
+                        self._filters if self.enabled else 0, list(self._groups), list(self._statuses),
+                        self.cfg.tun_adapter)
 
 
 # --- автозапуск через планировщик: обычный Run-ключ не умеет стартовать с правами админа без UAC ---

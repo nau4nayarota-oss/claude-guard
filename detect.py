@@ -10,8 +10,14 @@ from pathlib import Path
 
 import psutil
 
-# Подстроки в имени адаптера, по которым узнаём TUN от Happ и похожих клиентов
-TUN_HINTS = ("happ", "xray", "sing-box", "wintun", "tun2socks", "clash", "mihomo", "hiddify", "v2ray")
+# Подстроки в имени или описании адаптера, по которым узнаём VPN. Описание выручает, когда имя задаёт пользователь:
+# у WireGuard адаптер зовётся как туннель («wg0», «Дом»), а в описании — «WireGuard Tunnel»; у клиентов на xray,
+# sing-box и clash — «Wintun Userspace Tunnel»
+TUN_HINTS = ("happ", "xray", "sing-box", "singbox", "wintun", "tun2socks", "clash", "mihomo", "hiddify", "v2ray",
+             "nekoray", "throne", "wireguard", "amnezia", "tap-windows", "openvpn", "cloudflare", "nordlynx",
+             "surfshark", "mullvad", "windscribe", "outline", "vpn")
+# сети между своими устройствами, а не выход в интернет — VPN для нас не они, даже если в имени есть «VPN»
+TUN_EXCLUDE = ("tailscale", "zerotier", "hamachi", "radmin")
 
 CLAUDE_MSIX_FAMILY = "Claude_pzs8sxrjxfjjc"
 LOCAL = Path(os.environ.get("LOCALAPPDATA", ""))
@@ -156,6 +162,22 @@ def dedup(paths) -> dict[str, str]:
 
 
 @dataclass
+class Adapter:
+    name: str
+    desc: str
+    index: int
+    up: bool
+    ips: list[str]
+    loopback: bool
+    hardware: bool  # физическая сетевая карта или Hyper-V — VPN-адаптером быть не может
+
+    @property
+    def vpn_like(self) -> bool:
+        text = f"{self.name} {self.desc}".lower()
+        return any(h in text for h in TUN_HINTS) and not any(x in text for x in TUN_EXCLUDE)
+
+
+@dataclass
 class NetStatus:
     tun_name: str | None = None
     tun_ips: list[str] = field(default_factory=list)
@@ -163,6 +185,8 @@ class NetStatus:
     route_src: str | None = None
     rx: int = 0
     tx: int = 0
+    # все адаптеры с адресами (имя, адреса) — для выбора вручную в настройках
+    adapters: list[tuple[str, list[str]]] = field(default_factory=list)
 
     @property
     def via_vpn(self) -> bool:
@@ -188,6 +212,7 @@ _iphlp = ctypes.WinDLL("iphlpapi")
 GAA_FLAGS = 0x2 | 0x4 | 0x8  # без anycast, multicast и DNS-серверов
 ERROR_BUFFER_OVERFLOW = 111
 IF_OPER_UP = 1
+IF_TYPE_LOOPBACK = 24
 
 
 class _SOCKET_ADDRESS(ctypes.Structure):
@@ -256,8 +281,8 @@ def _sockaddr_ip(sa: _SOCKET_ADDRESS) -> str | None:
     return None
 
 
-def _adapters() -> list[tuple[str, int, bool, list[str]]]:
-    """(имя, индекс, поднят ли, адреса) — в том же порядке и с теми же именами, что psutil.net_if_addrs."""
+def _adapters() -> list[Adapter]:
+    """Сетевые адаптеры с адресами; имена — те же, что показывает psutil и «Сетевые подключения»."""
     global _gaa_buf
     size = ctypes.c_ulong(len(_gaa_buf))
     rc = ERROR_BUFFER_OVERFLOW
@@ -279,21 +304,31 @@ def _adapters() -> list[tuple[str, int, bool, list[str]]]:
             if ip:
                 ips.append(ip)
             u = u.contents.Next
-        out.append((a.FriendlyName or "", int(a.IfIndex), a.OperStatus == IF_OPER_UP, ips))
+        # fe80:: и 169.254.x — автоадреса без сети: у выключенного TAP они есть, но в интернет не ведут
+        ips = [ip for ip in ips if not ip.lower().startswith(("fe80", "169.254."))]
+        row = _MIB_IF_ROW2(InterfaceIndex=a.IfIndex)
+        hw = _iphlp.GetIfEntry2(ctypes.byref(row)) == 0 and bool(row.InterfaceAndOperStatusFlags & 1)
+        desc = a.Description or ""
+        out.append(Adapter(a.FriendlyName or "", desc, int(a.IfIndex), a.OperStatus == IF_OPER_UP,
+                           ips, a.IfType == IF_TYPE_LOOPBACK, hw or "hyper-v" in desc.lower()))
         node = a.Next
     return out
 
 
-def net_status() -> NetStatus:
+def net_status(adapter: str = "") -> NetStatus:
+    """adapter — имя адаптера, выбранного вручную; пусто — ищем VPN сами."""
     st = NetStatus(route_src=_route_source_ip())
-    for name, index, up, ips in _adapters():
-        if any(h in name.lower() for h in TUN_HINTS):
-            ips = [ip for ip in ips if not ip.lower().startswith("fe80")]
-            if not ips:
-                continue
-            st.tun_name, st.tun_ips, st.tun_up = name, ips, up
-            row = _MIB_IF_ROW2(InterfaceIndex=index)
-            if _iphlp.GetIfEntry2(ctypes.byref(row)) == 0:
-                st.rx, st.tx = row.InOctets, row.OutOctets
-            break
+    # реальная карта в роли «VPN» пустила бы трафик с настоящего IP — такие не предлагаем и не принимаем
+    found = [a for a in _adapters() if not a.loopback and not a.hardware]
+    st.adapters = [(a.name, a.ips) for a in found if a.ips]
+    cands = [a for a in found if a.ips and (a.name == adapter if adapter else a.vpn_like)]
+    # из нескольких VPN-адаптеров берём тот, через который сейчас идёт маршрут в интернет,
+    # иначе первый поднятый: установленный, но выключенный WARP не должен перебить рабочий Happ
+    pick = (next((a for a in cands if st.route_src in a.ips), None) or next((a for a in cands if a.up), None)
+            or (cands[0] if cands else None))
+    if pick:
+        st.tun_name, st.tun_ips, st.tun_up = pick.name, pick.ips, pick.up
+        row = _MIB_IF_ROW2(InterfaceIndex=pick.index)
+        if _iphlp.GetIfEntry2(ctypes.byref(row)) == 0:
+            st.rx, st.tx = row.InOctets, row.OutOctets
     return st
