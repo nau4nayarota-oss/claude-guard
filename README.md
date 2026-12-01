@@ -13,7 +13,7 @@
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-000000?style=flat-square&labelColor=1c1c21&logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.14-000000?style=flat-square&labelColor=1c1c21&logo=python)
 ![WFP](https://img.shields.io/badge/engine-WFP-ff2340?style=flat-square&labelColor=1c1c21)
-[![License](https://img.shields.io/badge/license-MIT-000000?style=flat-square&labelColor=1c1c21)](LICENSE)
+[![License](https://img.shields.io/badge/license-all%20rights%20reserved-000000?style=flat-square&labelColor=1c1c21)](LICENSE)
 
 [Скачать](https://github.com/nau4nayarota-oss/claude-guard/releases/latest) · [Как работает](#-как-это-работает) · [Сборка](#-сборка-из-исходников) · [English](#-english)
 
@@ -121,6 +121,8 @@ pyinstaller --noconfirm ClaudeGuard.spec
 
 Результат — `dist\ClaudeGuard.exe` (onefile, манифест `requireAdministrator`, иконка и версия внутри).
 
+Собранный exe — только для себя: передавать и выкладывать сборки нельзя, см. [лицензию](#-лицензия).
+
 ## ⚙️ Режимы
 
 | Режим | Что блокируется без VPN | Что остаётся |
@@ -163,6 +165,17 @@ i18n.py      — строки RU/EN
 assets/      — слои монстра, иконка
 ```
 
+## 📜 Лицензия
+
+© 2026 pxn1kx. **Все права защищены.** Код открыт для просмотра, но это не open source.
+
+- ✅ Можно бесплатно пользоваться программой на своих устройствах и собирать её для себя.
+- ❌ Нельзя продавать, перезаливать, выкладывать на другие сайты и в чаты, распространять изменённые версии и использовать код, дизайн и логотип в своих проектах.
+- 🔗 Делиться — только ссылкой на этот репозиторий.
+- ⚠️ Программа предоставляется «как есть», без гарантий.
+
+Полный текст — в [LICENSE](LICENSE).
+
 ---
 
 ## 🌍 English
@@ -184,11 +197,13 @@ assets/      — слои монстра, иконка
 
 **Build**: `pip install -r requirements.txt`, `python main.py`; exe — `pyinstaller --noconfirm ClaudeGuard.spec`.
 
+**License**: © 2026 pxn1kx, **all rights reserved** — source-available, not open source. Free to use on your own devices and to build for yourself; selling, re-uploading, redistributing, publishing modified versions or reusing the code, design or logo is not allowed. Share a link to this repository only. Provided as is, without warranty. Full text: [LICENSE](LICENSE).
+
 ---
 
 <div align="center">
 <sub>Не связан с Anthropic. Claude — товарный знак Anthropic PBC. · Not affiliated with Anthropic. Claude is a trademark of Anthropic PBC.</sub>
 <br><br>
 <img src="docs/logo.png" width="36" alt=""><br>
-<sub><b>pxn1kx</b> · MIT</sub>
+<sub><b>pxn1kx</b> · © 2026 · все права защищены · all rights reserved</sub>
 </div>

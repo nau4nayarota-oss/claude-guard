@@ -1,21 +1,120 @@
-MIT License
+Claude Guard
+Copyright (c) 2026 pxn1kx. Все права защищены. All rights reserved.
 
-Copyright (c) 2026 pxn1kx
+======================================================================
+ЛИЦЕНЗИОННОЕ СОГЛАШЕНИЕ
+======================================================================
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Программа Claude Guard — исполняемые файлы, исходный код, интерфейс,
+логотип, графика и документация (далее «Программа») — является
+интеллектуальной собственностью pxn1kx (далее «Автор»).
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Скачивая, устанавливая, собирая или используя Программу, вы принимаете
+условия этого соглашения. Если вы с ними не согласны — не используйте
+Программу и удалите её.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. ЧТО РАЗРЕШЕНО
+
+1.1. Бесплатно устанавливать и использовать Программу на своих
+     устройствах для личных нужд.
+1.2. Собирать Программу из исходного кода для собственного
+     использования, не передавая сборку другим лицам.
+1.3. Просматривать исходный код в официальном репозитории.
+
+2. ЧТО ЗАПРЕЩЕНО (без письменного разрешения Автора)
+
+2.1. Продавать Программу, её копии или доступ к ней, в том числе
+     в составе других продуктов, сборок, подписок и платных услуг.
+2.2. Распространять Программу: выкладывать на другие сайты,
+     файлообменники, форумы, в каналы и чаты, делать зеркала
+     и перезаливы, передавать копии другим лицам. Делиться можно
+     только ссылкой на официальную страницу:
+     https://github.com/nau4nayarota-oss/claude-guard
+2.3. Изменять Программу и распространять изменённые версии,
+     использовать её код, дизайн, логотип и графику в своих проектах.
+2.4. Удалять или изменять сведения об авторстве, название и логотип.
+2.5. Выдавать Программу или её части за свои.
+
+3. БЕЗ ГАРАНТИЙ
+
+Программа предоставляется «как есть». Автор не гарантирует, что
+Программа подходит для ваших целей, работает без ошибок и в любой
+ситуации предотвращает утечку реального IP-адреса. Вы используете
+Программу на свой риск.
+
+4. ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ
+
+Автор не несёт ответственности за любой ущерб, связанный
+с использованием Программы или невозможностью её использовать,
+включая потерю данных, блокировку аккаунтов, раскрытие IP-адреса
+и перебои в работе сети.
+
+5. ПРОЧЕЕ
+
+5.1. Нарушение условий автоматически прекращает ваше право
+     на использование Программы.
+5.2. Автор может изменять условия; новая редакция действует
+     с момента публикации в официальном репозитории.
+5.3. Claude — товарный знак Anthropic PBC. Программа не связана
+     с Anthropic и не одобрена ею. Названия других программ указаны
+     только для описания совместимости.
+5.4. Разрешения и вопросы: https://github.com/nau4nayarota-oss
+5.5. При расхождении русского и английского текста приоритет
+     у русского.
+
+======================================================================
+LICENSE AGREEMENT
+======================================================================
+
+Claude Guard — its executables, source code, user interface, logo,
+graphics and documentation (the "Software") — is the intellectual
+property of pxn1kx (the "Author").
+
+By downloading, installing, building or using the Software you accept
+this agreement. If you do not agree, do not use the Software and
+delete it.
+
+1. YOU MAY
+
+1.1. Install and use the Software free of charge on your own devices
+     for personal purposes.
+1.2. Build the Software from source for your own use, without passing
+     the build on to anyone else.
+1.3. View the source code in the official repository.
+
+2. YOU MAY NOT (without the Author's written permission)
+
+2.1. Sell the Software, copies of it or access to it, including as part
+     of other products, bundles, subscriptions or paid services.
+2.2. Distribute the Software: upload it to other websites, file hosts,
+     forums, channels or chats, create mirrors or re-uploads, or hand
+     copies to others. You may share only a link to the official page:
+     https://github.com/nau4nayarota-oss/claude-guard
+2.3. Modify the Software and distribute modified versions, or use its
+     code, design, logo or graphics in your own projects.
+2.4. Remove or alter authorship notices, the name or the logo.
+2.5. Present the Software or any part of it as your own.
+
+3. NO WARRANTY
+
+The Software is provided "as is". The Author does not warrant that it
+fits your purpose, is free of errors, or prevents exposure of your real
+IP address in every situation. You use the Software at your own risk.
+
+4. LIMITATION OF LIABILITY
+
+The Author is not liable for any damage arising from the use of, or
+inability to use, the Software, including data loss, account bans,
+IP address exposure and network outages.
+
+5. MISCELLANEOUS
+
+5.1. Any breach of these terms automatically terminates your right
+     to use the Software.
+5.2. The Author may change these terms; a new version takes effect
+     once published in the official repository.
+5.3. Claude is a trademark of Anthropic PBC. The Software is not
+     affiliated with or endorsed by Anthropic. Other product names are
+     mentioned only to describe compatibility.
+5.4. Permissions and questions: https://github.com/nau4nayarota-oss
+5.5. If the Russian and English texts differ, the Russian text prevails.
