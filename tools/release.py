@@ -24,7 +24,9 @@ REPO = updates.REPO
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}  # в окружении лежит протухший токен
-    return subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True, **kw)
+    # gh и git отдают UTF-8 (в заметках кириллица) — в кодировке консоли cp1251 разбор падал
+    return subprocess.run(cmd, cwd=ROOT, env=env, text=True, encoding="utf-8", errors="replace",
+                          capture_output=True, **kw)
 
 
 def die(msg: str) -> None:
