@@ -15,16 +15,16 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
 MODE_CLAUDE, MODE_SYSTEM = "claude", "system"
 KILL_DELAY_S = 3.0  # короткий обрыв при переподключении VPN — не повод закрывать программы
 RESTART_DELAY_S = 30.0  # столько ждём, что VPN-клиент переподключится сам, прежде чем перезапустить его
-# мгновенная подписка WFP на удаление фильтров: обратный вызов из потока RPC ещё не проверен с правами админа,
-# а ошибка в нём роняет программу — пока выключена, фильтры сверяются раз в секунду
-SUBSCRIBE_CHANGES = False
+# мгновенная подписка WFP на удаление фильтров (проверена с правами админа: удаление из чужой сессии приходит за ~1 мс);
+# сверка раз в секунду остаётся страховкой, если подписка недоступна
+SUBSCRIBE_CHANGES = True
 log = logging.getLogger("guard")
 
 
