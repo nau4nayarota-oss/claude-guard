@@ -15,7 +15,7 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
@@ -23,6 +23,18 @@ MODE_CLAUDE, MODE_SYSTEM = "claude", "system"
 KILL_DELAY_S = 3.0  # короткий обрыв при переподключении VPN — не повод закрывать программы
 RESTART_DELAY_S = 30.0  # столько ждём, что VPN-клиент переподключится сам, прежде чем перезапустить его
 log = logging.getLogger("guard")
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """Пишем во временный файл рядом и подменяем одним действием: оборвавшаяся запись
+    (сбой питания, падение) не оставит полупустой config.json, из-за которого сбросятся все настройки."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 class State(Enum):
@@ -62,6 +74,9 @@ class Snapshot:
     leaks: dict = field(default_factory=dict)  # detect.leak_report()
     restart_vpn: bool = False
     guard_anthropic: bool = True
+    stop_country: str = ""
+    stop_block: bool = False
+    force_block: bool = False
 
 
 @dataclass
@@ -95,6 +110,10 @@ class Config:
     child_paths: list[str] = field(default_factory=list)
     # перезапускать окно VPN-клиента, если VPN не вернулся за RESTART_DELAY_S
     restart_vpn: bool = False
+    # страна, которую claude.ai видеть не должен (обычно своя реальная), и блокировать ли тогда Claude
+    stop_country: str = ""
+    stop_block: bool = False
+    force_block: bool = False  # сейчас claude.ai видит стоп-страну: держим программы без сети и через VPN
     # намерение пользователя: если фильтры кто-то снял, при включённой защите их надо вернуть.
     # None — старый конфиг без поля, берём фактическое состояние WFP
     enabled: bool | None = None
@@ -109,12 +128,12 @@ class Config:
         return cls(**{k: v for k, v in d.items() if k in known})
 
     def save(self) -> None:
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        CFG_PATH.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write(CFG_PATH, json.dumps(asdict(self), ensure_ascii=False, indent=2))
 
 
 class Guard:
     def __init__(self):
+        self.fresh = not CFG_PATH.exists()  # первый запуск на этом ПК — покажем мастер
         self.cfg = Config.load()
         self.engine: wfp.Engine | None = None
         has_filters = bool(self._eng().our_filters())
@@ -130,6 +149,8 @@ class Guard:
         self._ne_since = wfp.filetime_now()
         self._ne_ok: bool | None = None
         self._children_free: list[str] = []
+        self._watch: set[int] = set()  # id наших фильтров, об удалении которых WFP сообщит сам
+        self.on_filters_deleted = None  # вызывается из потока RPC — интерфейс подставляет передачу сигнала
         self._drop_at: float | None = None  # момент падения — для перезапуска клиента (_down_since сбрасывает закрытие)
         self._restarted = False
         self._leaks: dict = {}
@@ -147,7 +168,19 @@ class Guard:
     def _eng(self) -> wfp.Engine:
         if self.engine is None:
             self.engine = wfp.Engine()
+            if hasattr(self.engine, "subscribe_deletes"):
+                try:
+                    self.engine.subscribe_deletes(self._filter_deleted)
+                except (OSError, wfp.WfpError) as e:  # без подписки остаётся сверка раз в секунду
+                    log.warning("Подписка на изменения WFP недоступна: %s", e)
         return self.engine
+
+    def _filter_deleted(self, fid: int) -> None:
+        if fid in self._watch:
+            self._watch = set()  # сняли сразу все — будим один раз, а не на каждый из десятков фильтров
+            cb = self.on_filters_deleted
+            if cb:
+                cb()
 
     def _reset_engine(self) -> None:
         if self.engine:
@@ -205,6 +238,27 @@ class Guard:
         self.cfg.save()
         what = "Своя программа" if which == "custom_paths" else "VPN-клиент"
         log.info("%s %s: %s", what, "добавлена" if add else "удалена", path)
+
+    def set_stop(self, country: str, block: bool) -> None:
+        country = country.strip().upper()[:2]
+        if (country, block) != (self.cfg.stop_country, self.cfg.stop_block):
+            self.cfg.stop_country, self.cfg.stop_block = country, block
+            if not (country and block):
+                self.cfg.force_block = False
+            self.cfg.save()
+            log.info("Стоп-страна: %s, блокировать Claude: %s", country or "нет", "да" if block else "нет")
+
+    def set_view(self, loc: str) -> None:
+        """Результат «что видит Claude»: страна совпала со стоп-страной — блок, иначе — снимаем блок."""
+        hit = bool(self.cfg.stop_country) and loc.upper() == self.cfg.stop_country
+        want = hit and self.cfg.stop_block
+        if want != self.cfg.force_block:
+            self.cfg.force_block = want
+            self.cfg.save()
+            if want:
+                log.warning("Стоп-страна: claude.ai видит %s — программы под защитой отрезаны и через VPN", loc)
+            else:
+                log.info("Стоп-страна: claude.ai видит %s — блок снят", loc)
 
     def set_restart_vpn(self, on: bool) -> None:
         self.cfg.restart_vpn = on
@@ -280,15 +334,21 @@ class Guard:
             system = False
         key = (tuple(sorted(self.paths)), tuple(self.cfg.tun_ips), system, self.cfg.allow_lan, tuple(vpn_apps),
                self.cfg.guard_anthropic)
+        key += (self.cfg.force_block,)
         if key == self._applied:
             return
         targets = [wfp.Target(p) for p in self.paths.values()]
-        n = self._eng().apply(targets, self.cfg.tun_ips, system=system,
+        self._watch = set()  # свои удаления при перестройке — не тревога
+        # стоп-страна: убираем разрешение для TUN — программы под защитой без сети и через VPN
+        tun = [] if self.cfg.force_block else self.cfg.tun_ips
+        n = self._eng().apply(targets, tun, system=system,
                               allow_apps=[wfp.Target(p) for p in vpn_apps], allow_lan=self.cfg.allow_lan,
                               anthropic=self.cfg.guard_anthropic)
         self._applied = key
         self._filters = n
         self._system_active = system
+        self._ours = dict(self._eng().our_filters())
+        self._watch = set(self._ours)
         log.info("Фильтры обновлены: %d шт., режим: %s, exe под защитой: %d, TUN: %s", n,
                  "весь ПК" if system else "выбранные программы", len(targets), ", ".join(self.cfg.tun_ips) or "нет")
 
@@ -484,14 +544,21 @@ class Guard:
                         tun_adapter=self.cfg.tun_adapter, kill_on_drop=self.cfg.kill_on_drop, closed=closed,
                         attempts=attempts, protect_children=self.cfg.protect_children,
                         children_free=list(self._children_free), leaks=dict(self._leaks),
-                        restart_vpn=self.cfg.restart_vpn, guard_anthropic=self.cfg.guard_anthropic)
+                        restart_vpn=self.cfg.restart_vpn, guard_anthropic=self.cfg.guard_anthropic,
+                        stop_country=self.cfg.stop_country, stop_block=self.cfg.stop_block,
+                        force_block=self.cfg.force_block and self.enabled)
 
 
 # --- автозапуск через планировщик: обычный Run-ключ не умеет стартовать с правами админа без UAC ---
 
-def _launch_cmd() -> tuple[str, str, str]:
-    if getattr(sys, "frozen", False):
-        return sys.executable, "--tray", str(Path(sys.executable).parent)
+class UnsafeAutostart(OSError):
+    """Собранный exe вне Program Files: автозапуск с правами админа из такой папки — повышение прав для любого."""
+
+
+def _launch_cmd(exe: Path | None = None) -> tuple[str, str, str]:
+    if exe is not None or getattr(sys, "frozen", False):
+        exe = Path(exe or sys.executable)
+        return str(exe), "--tray", str(exe.parent)
     exe = Path(sys.executable)
     pyw = exe.with_name("pythonw.exe")
     main = Path(__file__).with_name("main.py")
@@ -514,6 +581,8 @@ def uninstall(engine: "wfp.Engine | None" = None) -> int:
             e.close()
     if autostart_enabled():
         set_autostart(False)
+    import installer
+    installer.remove_entries()
     log.info("Удаление: снято фильтров %d, автозапуск убран", n)
     return n
 
@@ -522,12 +591,34 @@ def autostart_enabled() -> bool:
     return _schtasks("/Query", "/TN", TASK_NAME).returncode == 0
 
 
-def set_autostart(on: bool) -> None:
+def autostart_command() -> str:
+    """Какой exe запускает задача автозапуска; пусто — задачи нет."""
+    r = _schtasks("/Query", "/TN", TASK_NAME, "/XML")
+    if r.returncode:
+        return ""
+    xml = r.stdout.decode("utf-16", "replace") if r.stdout[:2] in (b"\xff\xfe", b"\xfe\xff") \
+        else r.stdout.decode("utf-8", "replace")
+    a, b = xml.find("<Command>"), xml.find("</Command>")
+    return xml[a + 9:b].strip() if a >= 0 and b > a else ""
+
+
+def autostart_unsafe() -> bool:
+    """Задача поднимает с правами админа exe из папки, куда может писать любой процесс."""
+    import installer
+    cmd = autostart_command()
+    return bool(cmd) and cmd.lower().endswith(".exe") and not installer.is_protected(cmd)
+
+
+def set_autostart(on: bool, exe: Path | None = None) -> None:
     if not on:
         _schtasks("/Delete", "/TN", TASK_NAME, "/F")
         log.info("Автозапуск выключен")
         return
-    cmd, args, cwd = _launch_cmd()
+    import installer
+    target = exe or (Path(sys.executable) if installer.frozen() else None)
+    if target is not None and not installer.is_protected(target):
+        raise UnsafeAutostart("для автозапуска Claude Guard нужно установить в Program Files")
+    cmd, args, cwd = _launch_cmd(exe)
     user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ['USERNAME']}"
     # через XML, потому что у /Create по умолчанию лимит работы 72 ч и запрет старта от батареи
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>

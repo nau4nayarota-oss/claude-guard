@@ -5,7 +5,7 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import struct
 import sys
 import urllib.error
 import urllib.request
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 import guard
+import installer
 import netio
 
 REPO = "nau4nayarota-oss/claude-guard"
@@ -23,6 +24,56 @@ RELEASES = f"https://github.com/{REPO}/releases"
 HOME = f"https://github.com/{REPO}"
 
 BUILD_OFFICIAL, BUILD_UNOFFICIAL, BUILD_SOURCE, BUILD_UNKNOWN = "official", "unofficial", "source", "unknown"
+
+# Открытый ключ подписи релизов (ECDSA P-256, X||Y). Закрытый лежит только у автора, вне репозитория:
+# SHA-256 берётся с того же GitHub, что и exe, а подпись не подделать, даже получив доступ к аккаунту.
+RELEASE_PUBKEY = bytes.fromhex("158e8dc4e955d2c58f26d1c5e9e0f2123ab4578cd316e974d233fa922fa8c445"
+                               "cfacf71f4bc48b8e91bc83a412d67372df577a7eb85221336d74d1f6a14dcced")
+SIG_SUFFIX = ".sig"  # ClaudeGuard.exe.sig — 64 байта r||s над SHA-256 exe
+
+
+def verify_sig(digest: bytes, sig: bytes, pub: bytes = RELEASE_PUBKEY) -> bool:
+    """Проверка ECDSA P-256 встроенной в Windows криптографией (CNG) — без сторонних библиотек."""
+    if len(digest) != 32 or len(sig) != 64 or len(pub) != 64:
+        return False
+    bc = ctypes.WinDLL("bcrypt")
+    bc.BCryptOpenAlgorithmProvider.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                               ctypes.c_ulong]
+    bc.BCryptImportKeyPair.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p,
+                                       ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_ulong, ctypes.c_ulong]
+    bc.BCryptVerifySignature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong,
+                                         ctypes.c_char_p, ctypes.c_ulong, ctypes.c_ulong]
+    bc.BCryptDestroyKey.argtypes = [ctypes.c_void_p]
+    bc.BCryptCloseAlgorithmProvider.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    for f in ("BCryptOpenAlgorithmProvider", "BCryptImportKeyPair", "BCryptVerifySignature"):
+        getattr(bc, f).restype = ctypes.c_long
+    alg, key = ctypes.c_void_p(), ctypes.c_void_p()
+    if bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "ECDSA_P256", None, 0):
+        return False
+    try:
+        blob = struct.pack("<II", 0x31534345, 32) + pub  # BCRYPT_ECCKEY_BLOB: ECS1, 32 байта на координату
+        if bc.BCryptImportKeyPair(alg, None, "ECCPUBLICBLOB", ctypes.byref(key), blob, len(blob), 0):
+            return False
+        try:
+            return bc.BCryptVerifySignature(key, None, digest, 32, sig, 64, 0) == 0
+        finally:
+            bc.BCryptDestroyKey(key)
+    finally:
+        bc.BCryptCloseAlgorithmProvider(alg, 0)
+
+
+def _file_sha256(path: Path) -> bytes:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.digest()
+
+
+def _fetch_sig(url: str, timeout: float = 15) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"ClaudeGuard/{guard.__version__}"})
+    with netio.urlopen(req, timeout) as r:
+        return r.read(256)
 
 
 @dataclass
@@ -34,6 +85,7 @@ class UpdateInfo:
     url: str = RELEASES    # страница релиза
     download: str = ""     # прямая ссылка на exe
     sha256: str = ""       # отпечаток exe, который GitHub считает сам при загрузке ассета
+    sig_url: str = ""      # подпись exe нашим ключом; без неё обновление не ставим
     size: int = 0
     published: str = ""
     error: str = ""
@@ -48,6 +100,11 @@ def _get_json(url: str, current: str, timeout: float) -> dict:
                                                "User-Agent": f"ClaudeGuard/{current}"})
     with netio.urlopen(req, timeout) as r:
         return json.load(r)
+
+
+def _sig_url(d: dict) -> str:
+    a = next((a for a in d.get("assets") or [] if str(a.get("name", "")).lower().endswith(".exe" + SIG_SUFFIX)), {})
+    return str(a.get("browser_download_url") or "")
 
 
 def _exe_asset(d: dict) -> tuple[dict, str]:
@@ -70,7 +127,7 @@ def check(current: str = guard.__version__, timeout: float = 10) -> UpdateInfo:
     asset, sha = _exe_asset(d)
     return UpdateInfo(ok=True, latest=tag, newer=bool(tag) and _ver(tag) > _ver(current),
                       notes=str(d.get("body") or ""), url=str(d.get("html_url") or RELEASES),
-                      download=str(asset.get("browser_download_url") or ""), sha256=sha,
+                      download=str(asset.get("browser_download_url") or ""), sha256=sha, sig_url=_sig_url(d),
                       size=int(asset.get("size") or 0), published=str(d.get("published_at") or "")[:10])
 
 
@@ -96,14 +153,20 @@ def verify_build(current: str = guard.__version__, timeout: float = 10) -> str:
     want = _exe_asset(d)[1]
     if not want:
         return BUILD_UNKNOWN
-    h = hashlib.sha256()
     try:
-        with open(sys.executable, "rb") as f:
-            while chunk := f.read(1 << 20):
-                h.update(chunk)
+        mine = _file_sha256(Path(sys.executable))
     except OSError:
         return BUILD_UNKNOWN
-    return BUILD_OFFICIAL if h.hexdigest() == want else BUILD_UNOFFICIAL
+    if mine.hex() != want:
+        return BUILD_UNOFFICIAL
+    sig_url = _sig_url(d)
+    if not sig_url:  # релизы до 1.5.0 без подписи — достаточно совпадения с GitHub
+        return BUILD_OFFICIAL
+    try:
+        sig = _fetch_sig(sig_url, timeout)
+    except (OSError, ValueError):
+        return BUILD_UNKNOWN
+    return BUILD_OFFICIAL if verify_sig(mine, sig) else BUILD_UNOFFICIAL
 
 
 def can_self_update() -> bool:
@@ -130,6 +193,13 @@ def download(info: UpdateInfo, progress: Callable[[int, int], None]) -> Path:
     if h.hexdigest() != info.sha256:
         tmp.unlink(missing_ok=True)
         raise ValueError("SHA-256 скачанного файла не совпал с релизом — файл повреждён или подменён")
+    try:
+        ok = bool(info.sig_url) and verify_sig(h.digest(), _fetch_sig(info.sig_url))
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        tmp.unlink(missing_ok=True)
+        raise ValueError("подпись релиза не сошлась с ключом автора — обновление не ставлю")
     return tmp
 
 
@@ -169,13 +239,7 @@ def install_and_restart(new_exe: Path) -> None:
     except OSError:
         os.replace(prev, cur)
         raise
-    # без сброса служебных переменных PyInstaller новая копия решит, что она «ребёнок» этой, и станет
-    # работать из нашей _MEI-папки, которую наш загрузчик удалит при выходе (так падала 1.3.0)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_") and k != "_MEIPASS2"}
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    # процесс уже с правами админа — дочерний наследует их, UAC не появится
-    subprocess.Popen([str(cur), "--after-update", str(os.getpid()), "--clean"], cwd=str(cur.parent), env=env,
-                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    installer.relaunch(cur)
 
 
 def rollback() -> None:

@@ -50,6 +50,12 @@ def _uninstall() -> int:
     except OSError as e:
         text = f"Не удалось снять фильтры WFP: {e}"
     shutil.rmtree(guard.APP_DIR, ignore_errors=True)
+    import installer
+    parts = installer.cleanup_cmd()  # запущенный из Program Files exe сам себя не удалит — после выхода
+    if parts:
+        import subprocess
+        subprocess.Popen(["cmd", "/c", "ping -n 3 127.0.0.1 >nul & " + " & ".join(parts)],
+                         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
     ctypes.windll.user32.MessageBoxW(None, text, "Claude Guard", 0x40)
     return 0
 
@@ -85,7 +91,9 @@ def main() -> int:
 
     guard.APP_DIR.mkdir(parents=True, exist_ok=True)
     bridge = ui.LogBridge()
-    fh = logging.FileHandler(guard.APP_DIR / "guard.log", encoding="utf-8")
+    # три файла по 2 МБ: пока VPN лежит, «Заблокировано» пишется каждые 5 с — без ротации лог рос бы бесконечно
+    from logging.handlers import RotatingFileHandler
+    fh = RotatingFileHandler(guard.APP_DIR / "guard.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[fh, bridge])
 

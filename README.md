@@ -74,6 +74,11 @@ flowchart LR
 - ⬆️ **Автообновление** через GitHub Releases: автопроверка при запуске и раз в 6 часов, пуш в трее и «что нового» прямо в окне. Кнопка **«Обновить»** скачивает exe, сверяет SHA-256 с релизом, подменяет себя и перезапускается — фильтры WFP всё это время на месте. Прошлая версия сохраняется — **откат** одной кнопкой
 - 🔒 **Свои запросы — только через VPN**: проверка обновлений, сборки и счётчик без VPN в сеть не выходят
 - 🗑 **Полное удаление**: кнопка в настройках или `ClaudeGuard.exe --uninstall` — снимает фильтры и автозапуск, стирает данные
+- 📦 **Установка в Program Files** одной кнопкой (и в мастере первого запуска): автозапуск с правами админа работает только оттуда — exe в «Загрузках» или в папке проекта может подменить любая программа
+- ✍️ **Подписанные релизы**: каждое обновление подписано ключом автора (ECDSA P-256) и проверяется встроенной криптографией Windows — подменённый exe не поставится, даже если кто-то получит доступ к GitHub
+- 🚩 **Стоп-страна**: если claude.ai видит твою реальную страну — тревога, а по желанию программы под защитой отрезаются и через VPN, пока маршрут не исправлен
+- ⚡ Удалённый кем-то фильтр WFP возвращается сразу — Windows сама сообщает об удалении
+- ❄️ Зимой поверх окна идёт лёгкий снег (выключается в настройках)
 - 🎨 Темы **чёрная / графит / светлая**, языки **RU / EN**, полноэкранный режим (F11)
 
 ## 🖼 Скриншоты
@@ -110,6 +115,8 @@ flowchart LR
 **Проверка**: включи защиту и отключи VPN — Claude потеряет связь, статус станет «ОТРЕЗАН», в журнале появится `VPN упал`. Включи VPN — всё вернётся само.
 
 ## 🔧 Сборка из исходников
+
+Тесты: `python -m pytest -q tests`.
 
 Нужен Python 3.12+ (разрабатывалось на 3.14).
 
@@ -166,7 +173,15 @@ guard.py     — ядро: состояние, синхронизация фил
 wfp.py       — ctypes-обёртка Windows Filtering Platform
 detect.py    — поиск exe Claude, VPN-клиента, TUN-адаптера, маршрута
 apps.py      — пресеты программ, поиск установленных и процессов с сетью
-ui.py        — окно, страницы, трей, фоновый поток опроса
+ui.py        — главное окно, трей, фоновый поток опроса
+uikit.py     — общая основа окна: стили, журнал, статистика сессии
+pages/       — страницы: главная, программы, статистика, журнал, настройки
+wizard.py    — мастер первого запуска
+installer.py — установка в Program Files
+netio.py     — свои запросы программы только через VPN
+tg.py        — уведомления в Telegram
+tools/release.py — релиз: тесты, сборка, подпись, публикация
+tests/       — pytest
 updates.py   — обновления и проверка официальной сборки через GitHub Releases
 telemetry.py — анонимный счётчик активных установок
 stats-worker/ — сервер счётчика (Cloudflare Worker + D1)
@@ -208,6 +223,7 @@ assets/      — слои монстра, иконка
 - **Blocked-attempts journal** from WFP net events; integrity check every second restores filters removed by anyone else
 - Optional: close protected apps if the VPN isn't back in 3 s, restart the VPN client after 30 s, Telegram alerts via your own bot, Ctrl+Alt+G hotkey
 - The app's own requests (updates, build check, statistics) go through the VPN only; one-click rollback to the previous version; full uninstall from Settings or `ClaudeGuard.exe --uninstall`
+- One-click install to Program Files (the admin autostart only runs from there); releases are signed with the author's ECDSA P-256 key and verified with Windows CNG before an update is installed; "stop country" alert and optional block; removed WFP filters come back instantly; first-run wizard, tray quick actions, saved window size, seasonal snow
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
 - Self-update via GitHub Releases: checks on start and every 6 hours, tray notification and release notes in the app; **Update** downloads the exe, verifies its SHA-256 against the release, swaps itself and restarts — WFP filters stay in place throughout
 - Black / graphite / light themes, RU / EN, full-screen mode

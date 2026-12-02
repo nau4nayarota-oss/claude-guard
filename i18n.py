@@ -54,6 +54,23 @@ T = {
         "uninstall_done": "Claude Guard удалён: снято фильтров WFP — {n}. Окно закроется.",
         "uninstall_failed": "Не удалось удалить:",
         "tray_view": "Claude теперь видит другую страну: {loc} (было {prev})",
+        "save_btn": "СОХРАНИТЬ",
+        "r_snow": "Снег", "r_snow_hint": "зимой (декабрь — февраль) поверх окна идёт лёгкий снег",
+        "tray_leaks": "Проверить утечки", "tray_view_item": "Claude видит: {loc} · {ip}",
+        "tray_view_unknown": "Claude видит: ещё не проверено",
+        "wiz_title": "CLAUDE GUARD", "wiz_sub": "Пока VPN работает — программы ходят в сеть через него. Упал VPN — "
+                                               "сеть им отрезается ядром Windows, реальный IP не светится.",
+        "wiz_vpn": "VPN", "wiz_no_vpn": "не найден — включи VPN или выбери адаптер в настройках",
+        "wiz_vpn_hint": "через этот адаптер программам под защитой можно в сеть",
+        "wiz_what": "Что защищать", "wiz_found": "найдено exe: {n}", "wiz_not_found": "не установлено",
+        "wiz_setup": "Установка", "wiz_install": "Установить в Program Files и запускать с Windows",
+        "wiz_install_hint": "туда пишут только администраторы — автозапуск с правами админа нельзя подменить",
+        "wiz_later": "ПОЗЖЕ",
+        "r_stop": "Стоп-страна", "r_stop_hint": "если claude.ai видит эту страну (обычно твою реальную) — тревога; "
+                                                 "с тумблером — программы под защитой отрезаются и через VPN, пока маршрут "
+                                                 "не исправлен. Проверка раз в минуту",
+        "tray_stop": "Claude видит стоп-страну {loc} — маршрут VPN-клиента идёт мимо прокси",
+        "sub_stop": "claude.ai видит стоп-страну {c} — программы под защитой отрезаны, исправь маршрут VPN",
         "r_restart": "Перезапускать VPN-клиент при падении",
         "r_restart_hint": "если VPN не вернулся за 30 с — закрыть окно клиента (Happ, v2rayN, Hiddify…) и открыть "
                           "заново. Поможет, если клиент сам подключается при запуске",
@@ -66,6 +83,15 @@ T = {
         "r_tg_test": "Проверить уведомление", "tg_find": "НАЙТИ", "tg_test": "ОТПРАВИТЬ",
         "tg_no_token": "Сначала вставь токен бота.", "tg_found": "Нашёл чат: {id}", "tg_sent": "Отправил — проверь Telegram.",
         "tg_test_msg": "✅ Claude Guard: уведомления работают",
+        "ban_unsafe": "Автозапуск небезопасен",
+        "ban_unsafe_hint": "Он поднимает Claude Guard с правами админа из папки, куда может писать любая программа — "
+                           "её exe можно подменить. Установи в Program Files: туда пишут только администраторы",
+        "install_btn": "УСТАНОВИТЬ", "r_install": "Установка", "install_ok": "Program Files ✓",
+        "install_portable": "портативная копия — автозапуск только после установки в Program Files",
+        "install_failed": "Не удалось установить:", "install_source": "Устанавливается только собранный exe.",
+        "confirm_install_autostart": "Автозапуск поднимает программу с правами администратора. Из этой папки "
+                                     "exe может подменить любая программа, поэтому сначала Claude Guard нужно "
+                                     "установить в Program Files.\n\nУстановить сейчас и включить автозапуск?",
         "r_children": "Защищать дочерние процессы",
         "r_children_hint": "MCP-серверы, node, python, git, которые запускает Claude. Такой exe блокируется "
                            "целиком — и когда его запускает не Claude",
@@ -206,6 +232,23 @@ T = {
         "uninstall_done": "Claude Guard uninstalled: {n} WFP filters removed. The window will close.",
         "uninstall_failed": "Uninstall failed:",
         "tray_view": "Claude now sees a different country: {loc} (was {prev})",
+        "save_btn": "SAVE",
+        "r_snow": "Snow", "r_snow_hint": "in winter (December — February) light snow falls over the window",
+        "tray_leaks": "Leak check", "tray_view_item": "Claude sees: {loc} · {ip}",
+        "tray_view_unknown": "Claude sees: not checked yet",
+        "wiz_title": "CLAUDE GUARD", "wiz_sub": "While the VPN works, apps reach the internet through it. If the VPN "
+                                               "drops, Windows cuts them off in the kernel — your real IP never shows.",
+        "wiz_vpn": "VPN", "wiz_no_vpn": "not found — turn the VPN on or pick the adapter in Settings",
+        "wiz_vpn_hint": "protected apps may reach the internet through this adapter",
+        "wiz_what": "What to protect", "wiz_found": "exe found: {n}", "wiz_not_found": "not installed",
+        "wiz_setup": "Setup", "wiz_install": "Install to Program Files and start with Windows",
+        "wiz_install_hint": "only administrators can write there — the admin autostart can't be swapped",
+        "wiz_later": "LATER",
+        "r_stop": "Stop country", "r_stop_hint": "if claude.ai sees this country (usually your real one) — alert; "
+                                                 "with the switch, protected apps are cut off even via the VPN until the "
+                                                 "route is fixed. Checked every minute",
+        "tray_stop": "Claude sees the stop country {loc} — the VPN client routes it outside the proxy",
+        "sub_stop": "claude.ai sees the stop country {c} — protected apps are cut off, fix the VPN route",
         "r_restart": "Restart the VPN client when VPN drops",
         "r_restart_hint": "if the VPN isn't back within 30 s, close the client window (Happ, v2rayN, Hiddify…) and "
                           "open it again. Helps if the client connects on start",
@@ -218,6 +261,15 @@ T = {
         "r_tg_test": "Test notification", "tg_find": "FIND", "tg_test": "SEND",
         "tg_no_token": "Paste the bot token first.", "tg_found": "Found chat: {id}", "tg_sent": "Sent — check Telegram.",
         "tg_test_msg": "✅ Claude Guard: notifications work",
+        "ban_unsafe": "Autostart is unsafe",
+        "ban_unsafe_hint": "It starts Claude Guard as admin from a folder any program can write to — its exe "
+                           "can be replaced. Install to Program Files: only administrators can write there",
+        "install_btn": "INSTALL", "r_install": "Installation", "install_ok": "Program Files ✓",
+        "install_portable": "portable copy — autostart only after installing to Program Files",
+        "install_failed": "Install failed:", "install_source": "Only the built exe can be installed.",
+        "confirm_install_autostart": "Autostart runs the app as administrator. From this folder any program could "
+                                     "replace the exe, so Claude Guard has to be installed to Program Files first."
+                                     "\n\nInstall now and turn autostart on?",
         "r_children": "Protect child processes",
         "r_children_hint": "MCP servers, node, python, git started by Claude. Such an exe is blocked as a whole — "
                            "also when something else starts it",

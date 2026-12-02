@@ -5,10 +5,10 @@ import time
 from collections import deque
 from collections.abc import Callable
 
-from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer,
-                            Signal)
+from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+                            QTimer, Signal)
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPainterPath,
-                           QPen)
+                           QPen, QRegion)
 from PySide6.QtWidgets import QAbstractButton, QBoxLayout, QHBoxLayout, QLabel, QMenu, QToolTip, QVBoxLayout, QWidget
 
 from i18n import lang
@@ -111,7 +111,10 @@ class Ticker(QObject):
         self.n = 0  # номер кадра — медленные анимации рисуются на каждом k-м, но в такт с остальными
 
     def due(self, fps: float) -> bool:
-        """Пора ли рисовать анимации, которой хватает fps кадров: целый делитель частоты экрана — без рывков."""
+        """Пора ли рисовать анимации, которой хватает fps кадров: целый делитель частоты экрана — без рывков.
+        Пока окно не в фокусе, на него не смотрят пристально — вдвое реже, вдвое меньше процессора."""
+        if QGuiApplication.applicationState() != Qt.ApplicationActive:
+            fps /= 2
         return self.n % max(1, round(self.hz / fps)) == 0
 
     def add(self, key: object, fn: Callable[[], bool]) -> None:
@@ -854,6 +857,100 @@ class Chips(QWidget):
                 p.drawEllipse(c, 3.1, 3.1)
             p.setPen(P.text if run or hov else P.muted)
             p.drawText(rr.adjusted(26, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+
+
+def snow_season() -> bool:
+    return time.localtime().tm_mon in (12, 1, 2)
+
+
+class Snow(QWidget):
+    """Сезонный снег сверху окна: кромка и редкие медленные снежинки, которые тают к низу полосы. Мышь проходит
+    насквозь. Снег только в верхней полосе (шапка и монстр, который и так перерисовывается): снежинки по всему окну
+    каждым кадром заставляли перерисовываться десятки карточек под ними — +15% ядра."""
+    COUNT = 30
+    CAP = 7  # высота снежной кромки сверху
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        rnd = random.Random(7)
+        # x — доля ширины, y — px, r — радиус, v — px/с, ph/amp — покачивание, a — непрозрачность
+        self._flakes = [{"x": rnd.random(), "y": rnd.uniform(-60, 360), "r": rnd.uniform(0.8, 2.1),
+                         "v": rnd.uniform(14, 34), "ph": rnd.uniform(0, 6.3), "amp": rnd.uniform(4, 14),
+                         "a": rnd.randint(55, 150)} for _ in range(self.COUNT)]
+        self._bumps = [rnd.uniform(0.35, 1.0) for _ in range(64)]
+        self._last = time.monotonic()
+        self._prev: list[QRect] = []
+        parent.installEventFilter(self)
+        self.setGeometry(parent.rect())
+        self.raise_()
+        ticker().add(self, self._frame)
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.Resize:
+            self.setGeometry(obj.rect())
+        return False
+
+    def _band(self) -> float:
+        return min(360.0, self.height() * 0.42)
+
+    def _alpha(self, f: dict) -> int:
+        k = 1.0 - max(0.0, f["y"] - self._band() * 0.55) / (self._band() * 0.45)
+        return int(f["a"] * max(0.0, min(1.0, k)))
+
+    def _pos(self, f: dict, now: float) -> QPointF:
+        return QPointF(f["x"] * self.width() + math.sin(now * 0.6 + f["ph"]) * f["amp"], f["y"])
+
+    def _frame(self) -> bool:
+        # 25 к/с — делитель кадров монстра (50): обновления сливаются с его кадрами в одну перерисовку
+        if not (self.isVisible() and ticker().due(25) and _visible(self)):
+            return True
+        now = time.monotonic()
+        dt, self._last = min(0.1, now - self._last), now
+        band = self._band()
+        rects = []
+        for f in self._flakes:
+            f["y"] += f["v"] * dt
+            if f["y"] > band:
+                f["y"], f["x"] = -4.0, random.random()
+            if self._alpha(f) <= 0:
+                continue
+            p = self._pos(f, now)
+            r = int(f["r"]) + 2
+            rects.append(QRect(int(p.x()) - r, int(p.y()) - r, 2 * r + 1, 2 * r + 1))
+        region = QRegion()
+        for rc in self._prev + rects:  # стереть старое место и нарисовать новое — одной областью за кадр
+            region += rc
+        if not region.isEmpty():
+            self.update(region)
+        self._prev = rects
+        return True
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w = self.width()
+        clip = e.rect()
+        if clip.top() < self.CAP + 2:  # кромка снега сверху: неровная, как налипший снег
+            path = QPainterPath(QPointF(0, 0))
+            n = len(self._bumps)
+            for i, b in enumerate(self._bumps):
+                path.lineTo(QPointF(w * (i + 0.5) / n, self.CAP * b))
+            path.lineTo(QPointF(w, self.CAP * 0.6))
+            path.lineTo(QPointF(w, 0))
+            path.closeSubpath()
+            g = QLinearGradient(0, 0, 0, self.CAP)
+            g.setColorAt(0, QColor(255, 255, 255, 150))
+            g.setColorAt(1, QColor(255, 255, 255, 40))
+            p.fillPath(path, g)
+        p.setPen(Qt.NoPen)
+        now = time.monotonic()
+        for f in self._flakes:
+            pt = self._pos(f, now)
+            if clip.contains(int(pt.x()), int(pt.y())):
+                p.setBrush(QColor(255, 255, 255, self._alpha(f)))
+                p.drawEllipse(pt, f["r"], f["r"])
 
 
 class LiveDot(QWidget):

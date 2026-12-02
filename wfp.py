@@ -196,6 +196,26 @@ class Drop:
     filter: str    # имя нашего фильтра
 
 
+class FILTER_ENUM_TEMPLATE(ctypes.Structure):
+    _fields_ = [("providerKey", ctypes.POINTER(GUID)), ("layerKey", GUID), ("enumType", ctypes.c_int),
+                ("flags", ctypes.c_uint32), ("providerContextTemplate", ctypes.c_void_p),
+                ("numFilterConditions", ctypes.c_uint32), ("filterCondition", ctypes.c_void_p),
+                ("actionMask", ctypes.c_uint32), ("calloutKey", ctypes.POINTER(GUID))]
+
+
+class FILTER_SUBSCRIPTION(ctypes.Structure):
+    _fields_ = [("enumTemplate", ctypes.POINTER(FILTER_ENUM_TEMPLATE)), ("flags", ctypes.c_uint32),
+                ("sessionKey", GUID)]
+
+
+class FILTER_CHANGE(ctypes.Structure):
+    _fields_ = [("changeType", ctypes.c_int), ("filterKey", GUID), ("filterId", ctypes.c_uint64)]
+
+
+CHANGE_CB = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(FILTER_CHANGE))
+SUB_NOTIFY_ON_DELETE = 0x2
+CHANGE_DELETE = 2
+
 _H = wt.HANDLE
 _fwp.FwpmEngineOpen0.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(SESSION), ctypes.POINTER(_H)]
 _fwp.FwpmEngineClose0.argtypes = [_H]
@@ -211,6 +231,11 @@ _fwp.FwpmFilterEnum0.argtypes = [_H, _H, ctypes.c_uint32, ctypes.POINTER(ctypes.
 _fwp.FwpmFilterDestroyEnumHandle0.argtypes = [_H, _H]
 _fwp.FwpmFreeMemory0.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
 _fwp.FwpmGetAppIdFromFileName0.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.POINTER(BLOB))]
+_fwp.FwpmFilterSubscribeChanges0.argtypes = [_H, ctypes.POINTER(FILTER_SUBSCRIPTION), CHANGE_CB, ctypes.c_void_p,
+                                            ctypes.POINTER(_H)]
+_fwp.FwpmFilterSubscribeChanges0.restype = ctypes.c_uint32
+_fwp.FwpmFilterUnsubscribeChanges0.argtypes = [_H, _H]
+_fwp.FwpmFilterUnsubscribeChanges0.restype = ctypes.c_uint32
 _fwp.FwpmNetEventCreateEnumHandle0.argtypes = [_H, ctypes.POINTER(NE_TEMPLATE0), ctypes.POINTER(_H)]
 _fwp.FwpmNetEventEnum0.argtypes = [_H, _H, ctypes.c_uint32, ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(NET_EVENT0))),
                                    ctypes.POINTER(ctypes.c_uint32)]
@@ -282,11 +307,35 @@ class Engine:
         _check(_fwp.FwpmEngineOpen0(None, RPC_C_AUTHN_WINNT, None, ctypes.byref(sess), ctypes.byref(self.h)),
                "FwpmEngineOpen0")
         self._keep: list = []
+        self._subs: list = []  # (handle, callback, структуры) — живут, пока жива подписка
 
     def close(self) -> None:
         if self.h:
+            for sh, *_ in self._subs:
+                _fwp.FwpmFilterUnsubscribeChanges0(self.h, sh)
+            self._subs.clear()
             _fwp.FwpmEngineClose0(self.h)
             self.h = _H()
+
+    def subscribe_deletes(self, on_delete) -> None:
+        """WFP сам сообщит, что фильтр удалён, — без ожидания следующей сверки. on_delete(filter_id)
+        вызывается из потока RPC, поэтому внутри — только передать сигнал дальше."""
+        def cb(_ctx, change):
+            try:
+                if change and change.contents.changeType == CHANGE_DELETE:
+                    on_delete(change.contents.filterId)
+            except Exception:  # исключение из обратного вызова уронило бы поток RPC
+                pass
+        fn = CHANGE_CB(cb)
+        for layer in (LAYER_CONNECT_V4, LAYER_CONNECT_V6):
+            tpl = FILTER_ENUM_TEMPLATE()
+            tpl.layerKey = GUID.of(layer)
+            tpl.actionMask = 0xFFFFFFFF
+            sub = FILTER_SUBSCRIPTION(ctypes.pointer(tpl), SUB_NOTIFY_ON_DELETE)
+            sh = _H()
+            _check(_fwp.FwpmFilterSubscribeChanges0(self.h, ctypes.byref(sub), fn, None, ctypes.byref(sh)),
+                   "FwpmFilterSubscribeChanges0")
+            self._subs.append((sh, fn, tpl, sub))
 
     def __enter__(self):
         return self
