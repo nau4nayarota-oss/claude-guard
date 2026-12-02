@@ -77,7 +77,6 @@ flowchart LR
 - 📦 **Установка в Program Files** одной кнопкой (и в мастере первого запуска): автозапуск с правами админа работает только оттуда — exe в «Загрузках» или в папке проекта может подменить любая программа
 - ✍️ **Подписанные релизы**: каждое обновление подписано ключом автора (ECDSA P-256) и проверяется встроенной криптографией Windows — подменённый exe не поставится, даже если кто-то получит доступ к GitHub
 - 🚩 **Стоп-страна**: если claude.ai видит твою реальную страну — тревога, а по желанию программы под защитой отрезаются и через VPN, пока маршрут не исправлен
-- ⚡ Удалённый кем-то фильтр WFP возвращается сразу — Windows сама сообщает об удалении
 - ❄️ Зимой поверх окна идёт лёгкий снег (выключается в настройках)
 - 🎨 Темы **чёрная / графит / светлая**, языки **RU / EN**, полноэкранный режим (F11)
 
@@ -223,7 +222,7 @@ assets/      — слои монстра, иконка
 - **Blocked-attempts journal** from WFP net events; integrity check every second restores filters removed by anyone else
 - Optional: close protected apps if the VPN isn't back in 3 s, restart the VPN client after 30 s, Telegram alerts via your own bot, Ctrl+Alt+G hotkey
 - The app's own requests (updates, build check, statistics) go through the VPN only; one-click rollback to the previous version; full uninstall from Settings or `ClaudeGuard.exe --uninstall`
-- One-click install to Program Files (the admin autostart only runs from there); releases are signed with the author's ECDSA P-256 key and verified with Windows CNG before an update is installed; "stop country" alert and optional block; removed WFP filters come back instantly; first-run wizard, tray quick actions, saved window size, seasonal snow
+- One-click install to Program Files (the admin autostart only runs from there); releases are signed with the author's ECDSA P-256 key and verified with Windows CNG before an update is installed; "stop country" alert and optional block; first-run wizard, tray quick actions, saved window size, seasonal snow
 - Statistics, filtered logs, Claude version tracking, tray notifications, autostart via Task Scheduler
 - Self-update via GitHub Releases: checks on start and every 6 hours, tray notification and release notes in the app; **Update** downloads the exe, verifies its SHA-256 against the release, swaps itself and restarts — WFP filters stay in place throughout
 - Black / graphite / light themes, RU / EN, full-screen mode

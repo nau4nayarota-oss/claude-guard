@@ -22,6 +22,9 @@ TASK_NAME = "ClaudeGuard"
 MODE_CLAUDE, MODE_SYSTEM = "claude", "system"
 KILL_DELAY_S = 3.0  # короткий обрыв при переподключении VPN — не повод закрывать программы
 RESTART_DELAY_S = 30.0  # столько ждём, что VPN-клиент переподключится сам, прежде чем перезапустить его
+# мгновенная подписка WFP на удаление фильтров: обратный вызов из потока RPC ещё не проверен с правами админа,
+# а ошибка в нём роняет программу — пока выключена, фильтры сверяются раз в секунду
+SUBSCRIBE_CHANGES = False
 log = logging.getLogger("guard")
 
 
@@ -168,7 +171,7 @@ class Guard:
     def _eng(self) -> wfp.Engine:
         if self.engine is None:
             self.engine = wfp.Engine()
-            if hasattr(self.engine, "subscribe_deletes"):
+            if SUBSCRIBE_CHANGES and hasattr(self.engine, "subscribe_deletes"):
                 try:
                     self.engine.subscribe_deletes(self._filter_deleted)
                 except (OSError, wfp.WfpError) as e:  # без подписки остаётся сверка раз в секунду
