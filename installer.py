@@ -33,14 +33,14 @@ def installed() -> bool:
     return frozen() and _norm(sys.executable) == _norm(EXE)
 
 
-def relaunch(exe: Path) -> None:
+def relaunch(exe: Path, extra: tuple[str, ...] = ()) -> None:
     """Запуск новой копии вместо этой: она дождётся нашего выхода и заберёт мьютекс."""
     # без сброса служебных переменных PyInstaller новая копия решит, что она «ребёнок» этой, и станет
     # работать из нашей _MEI-папки, которую наш загрузчик удалит при выходе (так падала 1.3.0)
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_") and k != "_MEIPASS2"}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     # процесс уже с правами админа — дочерний наследует их, UAC не появится
-    subprocess.Popen([str(exe), "--after-update", str(os.getpid()), "--clean"], cwd=str(exe.parent), env=env,
+    subprocess.Popen([str(exe), "--after-update", str(os.getpid()), "--clean", *extra], cwd=str(exe.parent), env=env,
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 
@@ -69,7 +69,7 @@ def _register(key: str = UNINSTALL_KEY) -> None:
             winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, val)
 
 
-def install(autostart: bool) -> None:
+def install(autostart: bool, extra: tuple[str, ...] = ()) -> None:
     """Копирует себя в Program Files, регистрирует, ставит ярлык и запускает установленную копию.
     Вызывающий сразу после этого должен выйти."""
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
@@ -81,7 +81,7 @@ def install(autostart: bool) -> None:
     if autostart or guard.autostart_enabled():
         guard.set_autostart(True, exe=EXE)  # старая задача смотрела на незащищённую копию — перенаправляем
     guard.log.info("Установлен в %s", INSTALL_DIR)
-    relaunch(EXE)
+    relaunch(EXE, extra)
 
 
 def remove_entries(key: str = UNINSTALL_KEY) -> None:

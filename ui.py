@@ -319,8 +319,13 @@ class MainWindow(QWidget):
 
         self.tray.show()
         self._apply_hotkey()
-        self._install_after = False
-        if g.fresh and not self.prefs.get("wizard_done"):
+        self._fresh = g.fresh
+        # запуск не из Program Files — сначала окно установки; после установки копия из Program Files
+        # получит --wizard и покажет мастер (её конфиг уже не «свежий» — его создала эта копия)
+        if installer.frozen() and not installer.installed() and "--after-update" not in sys.argv \
+                and self.prefs.get("install_prompt") != "skip":
+            QTimer.singleShot(500, self.show_install)
+        elif "--wizard" in sys.argv or (g.fresh and not self.prefs.get("wizard_done")):
             QTimer.singleShot(700, self.show_wizard)
         self.setMinimumSize(560, 600)
         avail = self.screen().availableGeometry().height() if self.screen() else 1000
@@ -674,13 +679,13 @@ class MainWindow(QWidget):
         self.ban_free.setVisible(free)
         self.banners.setVisible(bad or free or unsafe)
 
-    def install(self, autostart: bool) -> None:
+    def install(self, autostart: bool, wizard: bool = False) -> None:
         """Установка в Program Files: копия перезапускается оттуда, эта выходит."""
         if not installer.frozen():
             QMessageBox.information(self, APP_TITLE, tr("install_source"))
             return
         try:
-            installer.install(autostart)
+            installer.install(autostart, ("--wizard",) if wizard else ())
         except OSError as e:
             QMessageBox.critical(self, APP_TITLE, f"{tr('install_failed')}\n{e}")
             return
@@ -793,6 +798,16 @@ class MainWindow(QWidget):
         self.home.monster.glitch(380)
         self.req_enable.emit(not self._enabled)
 
+    def show_install(self) -> None:
+        self.show_window()
+        dlg = wizard.InstallDialog(self, self._last.state if self._last else State.OFF, APP_TITLE)
+        if dlg.exec() == QDialog.Accepted:
+            self.install(dlg.autostart(), wizard=self._fresh and not self.prefs.get("wizard_done"))
+            return
+        self.set_pref("install_prompt", "skip")  # один раз: дальше — плашка и кнопка в «О версии»
+        if self._fresh and not self.prefs.get("wizard_done"):
+            QTimer.singleShot(300, self.show_wizard)
+
     def show_wizard(self) -> None:
         if self._last is None:
             return
@@ -807,19 +822,12 @@ class MainWindow(QWidget):
         for pid, on in res["presets"].items():
             if current.get(pid) != on:
                 self.req_preset.emit(pid, on)
-        self._install_after = res["install"]
         if not self._enabled:
-            self.toggle()  # установка — после того как воркер включит защиту, иначе выход оборвёт очередь
-        elif self._install_after:
-            self._install_after = False
-            QTimer.singleShot(1200, lambda: self.install(autostart=True))
+            self.toggle()
 
     def _on_toggled(self, s: Snapshot) -> None:
         self._toggle_pending = False
         self.render(s)
-        if self._install_after:
-            self._install_after = False
-            QTimer.singleShot(800, lambda: self.install(autostart=True))
         if s.error:
             QMessageBox.critical(self, APP_TITLE, f"{tr('wfp_fail')}\n{s.error}")
 

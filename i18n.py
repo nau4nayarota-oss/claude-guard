@@ -55,6 +55,10 @@ T = {
         "uninstall_failed": "Не удалось удалить:",
         "tray_view": "Claude теперь видит другую страну: {loc} (было {prev})",
         "save_btn": "СОХРАНИТЬ",
+        "inst_text": "Установи в Program Files — туда пишут только администраторы, поэтому автозапуск "
+                     "с правами админа никто не подменит. Займёт секунду.",
+        "inst_auto": "Запускать вместе с Windows", "inst_auto_hint": "в трее, без запроса UAC",
+        "inst_go": "УСТАНОВИТЬ", "inst_skip": "Запустить без установки",
         "r_snow": "Снег", "r_snow_hint": "зимой (декабрь — февраль) поверх окна идёт лёгкий снег",
         "tray_leaks": "Проверить утечки", "tray_view_item": "Claude видит: {loc} · {ip}",
         "tray_view_unknown": "Claude видит: ещё не проверено",
@@ -233,6 +237,10 @@ T = {
         "uninstall_failed": "Uninstall failed:",
         "tray_view": "Claude now sees a different country: {loc} (was {prev})",
         "save_btn": "SAVE",
+        "inst_text": "Install to Program Files — only administrators can write there, so nobody can swap "
+                     "the admin autostart. Takes a second.",
+        "inst_auto": "Start with Windows", "inst_auto_hint": "in the tray, no UAC prompt",
+        "inst_go": "INSTALL", "inst_skip": "Run without installing",
         "r_snow": "Snow", "r_snow_hint": "in winter (December — February) light snow falls over the window",
         "tray_leaks": "Leak check", "tray_view_item": "Claude sees: {loc} · {ip}",
         "tray_view_unknown": "Claude sees: not checked yet",
