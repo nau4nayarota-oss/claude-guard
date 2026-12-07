@@ -160,6 +160,7 @@ _k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 _k32.OpenProcess.restype = wt.HANDLE
 _k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
 _k32.CloseHandle.argtypes = [wt.HANDLE]
+_k32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
 
 
 def _proc_table() -> list[tuple[int, int, str]]:
@@ -191,6 +192,19 @@ def _exe_of(pid: int) -> str:
         _k32.CloseHandle(h)
 
 
+def _created(pid: int) -> int:
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return 0
+    try:
+        t = [wt.FILETIME() for _ in range(4)]
+        if not _k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+            return 0
+        return t[0].dwHighDateTime << 32 | t[0].dwLowDateTime
+    finally:
+        _k32.CloseHandle(h)
+
+
 def descendants(parent_paths) -> list[str]:
     """exe всех процессов, запущенных программами под защитой (на любую глубину)."""
     want = {os.path.normcase(os.path.abspath(p)) for p in parent_paths}
@@ -200,12 +214,21 @@ def descendants(parent_paths) -> list[str]:
     for pid, ppid, _ in table:
         kids.setdefault(ppid, []).append(pid)
     parents = {pid for pid, _, name in table if name in names and os.path.normcase(_exe_of(pid)) in want}
+    born = {p: _created(p) for p in parents}
     out, seen, stack = set(), set(parents), list(parents)
     while stack:
-        for c in kids.get(stack.pop(), ()):
+        par = stack.pop()
+        for c in kids.get(par, ()):
             if c in seen:
                 continue
+            # Windows не переназначает родителя: у сироты ppid указывает на умерший процесс. Если этот pid
+            # потом достался программе под защитой, сирота (у wininit.exe — вместе со всеми службами)
+            # выглядит её потомком. Настоящий потомок всегда запущен позже родителя
+            t = _created(c)
+            if not t or t < born[par]:
+                continue
             seen.add(c)
+            born[c] = t
             stack.append(c)
             exe = _exe_of(c)
             if exe and os.path.normcase(exe) not in want:

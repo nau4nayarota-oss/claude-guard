@@ -291,7 +291,12 @@ def target_blob(t: Target) -> bytes:
     if t.prefix:
         # без завершающего нуля, иначе префикс не совпадёт ни с одним полным путём
         return nt_path(t.path).encode("utf-16-le")
-    return app_id_from_file(t.path)
+    try:
+        return app_id_from_file(t.path)
+    except WfpError:
+        # API открывает файл, а самозащита антивирусов (Kaspersky) отвечает 0x5 — и из-за одного exe
+        # не вставал весь набор фильтров. Blob API — тот же NT-путь в нижнем регистре с нулём на конце
+        return (nt_path(t.path) + "\0").encode("utf-16-le")
 
 
 class Engine:

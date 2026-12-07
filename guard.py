@@ -15,7 +15,7 @@ import apps
 import detect
 import wfp
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 APP_DIR = Path(os.environ["APPDATA"]) / "ClaudeGuard"
 CFG_PATH = APP_DIR / "config.json"
 TASK_NAME = "ClaudeGuard"
@@ -111,6 +111,7 @@ class Config:
     # брать под защиту exe, которые запускают программы под защитой (MCP-серверы, node, python, git)
     protect_children: bool = False
     child_paths: list[str] = field(default_factory=list)
+    child_paths_v: int = 0
     # перезапускать окно VPN-клиента, если VPN не вернулся за RESTART_DELAY_S
     restart_vpn: bool = False
     # страна, которую claude.ai видеть не должен (обычно своя реальная), и блокировать ли тогда Claude
@@ -144,6 +145,13 @@ class Guard:
             self.cfg.enabled = has_filters
             self.cfg.save()
         self.enabled = bool(self.cfg.enabled)
+        if self.cfg.child_paths_v < 1:
+            # до 1.5.2 переиспользованный pid делал «дочерними» службы и антивирус — собираем список заново,
+            # настоящие потомки вернутся за 5 с, как только запустятся
+            if self.cfg.child_paths:
+                log.info("Список дочерних процессов сброшен: %d exe", len(self.cfg.child_paths))
+            self.cfg.child_paths, self.cfg.child_paths_v = [], 1
+            self.cfg.save()
         self.paths: dict[str, str] = {}
         self._applied: tuple | None = None
         self._via_vpn: bool | None = None

@@ -11,6 +11,7 @@ import guard
 import installer
 import netio
 import updates
+import wfp
 
 
 def _sign(key, digest: bytes) -> bytes:
@@ -67,6 +68,29 @@ def test_adapters_and_process_tree_fast():
     t = time.perf_counter()
     detect.descendants([sys.executable])
     assert time.perf_counter() - t < 1.0  # вариант на psutil занимал 3 с и держал GIL
+
+
+def test_descendants_ignore_reused_pid(monkeypatch):
+    # wininit.exe — сирота с ppid умершего smss.exe; этот pid достался claude.exe
+    table = [(100, 4, "claude.exe"), (200, 100, "node.exe"), (300, 100, "wininit.exe"), (400, 300, "avp.exe")]
+    exes = {100: r"C:\c\claude.exe", 200: r"C:\n\node.exe", 300: r"C:\Windows\System32\wininit.exe",
+            400: r"C:\k\avp.exe"}
+    born = {100: 1000, 200: 2000, 300: 10, 400: 20}
+    monkeypatch.setattr(detect, "_proc_table", lambda: table)
+    monkeypatch.setattr(detect, "_exe_of", exes.get)
+    monkeypatch.setattr(detect, "_created", born.get)
+    assert detect.descendants([r"C:\c\claude.exe"]) == [r"C:\n\node.exe"]
+
+
+def test_app_id_fallback_matches_api(monkeypatch):
+    t = wfp.Target(sys.executable)
+    api = wfp.target_blob(t)
+    assert api == (wfp.nt_path(sys.executable) + "\0").encode("utf-16-le")
+
+    def denied(path):  # так отвечает самозащита Kaspersky на avp.exe
+        raise wfp.WfpError(f"FwpmGetAppIdFromFileName0({path}): 0x00000005")
+    monkeypatch.setattr(wfp, "app_id_from_file", denied)
+    assert wfp.target_blob(t) == api
 
 
 def test_vpn_detection_rules():
